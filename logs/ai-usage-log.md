@@ -1298,15 +1298,64 @@
 - **Act:** Membuat `scripts/test_concurrent_krs.py`, memperbaiki `_ambil_mk_dalam_krs(..., current_read=True)` di `app/services/krs_manager.py`, memverifikasi 10/10 ronde paralel di MySQL multi-worker (`24 SKS`, 0 anomali) dan 46/46 tes pytest KRS, lalu melakukan commit dan pencatatan log AI.
 - **Reflect:** Pengujian konkurensi empiris terhadap mesin basis data produksi (MySQL InnoDB multi-worker) adalah jaring pengaman yang tak tergantikan—satu kali eksekusi langsung mengungkap *subtle MVCC write skew bug* yang tidak terdeteksi oleh seluruh 114 unit test in-memory SQLite.
 
+---
 
+## AI Usage Log: Minggu 6
 
+### Prompt #1 (versi: V1 - State Machine KRS, Optimistic Locking `version_id_col`, Model `KRSLog` & `Notifikasi`, dan Migrasi Alembic `20261220_0005`)
+- **Tanggal / alat AI:** 20 Desember 2026 / Antigravity (Gemini)
+- **Tujuan:** Memperbarui model `KRS` di `app/models/krs.py` dengan state machine berbasis tabel transisi dictionary (`TRANSISI`, `TransitionError`, `cek_transisi()`, `transition()`), penguncian optimis (`version` + `version_id_col`), kolom audit workflow (`submitted_at`, `approved_at`, `diubah_pada`, `catatan_revisi`), serta menambahkan model `KRSLog` dan `Notifikasi` beserta ekspornya di `app/models/__init__.py` dan migrasi Alembic `20261220_0005` yang aman di SQLite (`render_as_batch`) dan MySQL.
+- **Prompt:**
+  ```text
+  Anda adalah arsitek OOP dan backend engineer Python senior.
 
+  Konteks:
+  Melanjutkan proyek "SEVIMA Mini" (FastAPI, SQLAlchemy 2.0, Alembic).
+  Kondisi proyek saat ini:
+  - Model KRS ada di `app/models/krs.py` dengan enum `KRSStatus` (DRAFT="draft", SUBMITTED="submitted", APPROVED="approved", REVISION="revision") dan kolom `dosen_pa: Mapped[Optional[str]]`.
+  - Revisi Alembic terakhir adalah `20261220_0004` di `app/alembic/versions/`.
 
+  Tugas:
+  1. Perbarui `app/models/krs.py` (dan ekspor model baru di `app/models/__init__.py`):
+     - Definisikan domain exception `TransitionError` (atau impor dari modul exception bersama agar tidak circular import).
+     - Definisikan tabel transisi sebagai dictionary `TRANSISI`: kunci `(KRSStatus, str)` dengan aktor `"mahasiswa"` atau `"dosen_pa"`, nilai `frozenset[KRSStatus]`:
+       * (DRAFT, "mahasiswa") -> {SUBMITTED}
+       * (SUBMITTED, "dosen_pa") -> {APPROVED, REVISION}
+       * (REVISION, "mahasiswa") -> {SUBMITTED}
+       * APPROVED adalah status akhir (tidak ada transisi keluar).
+     - Pada kelas `KRS`:
+       * Tambahkan method `cek_transisi(self, target: KRSStatus, aktor: str) -> None` menggunakan `TRANSISI.get((self.status, aktor), frozenset())`; jika target tidak ada, raise `TransitionError` berbahasa Indonesia yang jelas (contoh: `"Transisi tidak diizinkan: draft -> approved untuk aktor 'mahasiswa'."`).
+       * Tambahkan method `transition(self, target: KRSStatus, aktor: str) -> None` yang memanggil `self.cek_transisi(target, aktor)` lalu mengubah `self.status = target`. Ini SATU-SATUNYA tempat status boleh diubah.
+       * Tambahkan kolom penguncian optimis `version: Mapped[int]` (default=1, nullable=False) dengan `__mapper_args__ = {"version_id_col": version}` agar SQLAlchemy otomatis menaikkan version pada setiap UPDATE dan melempar `StaleDataError` jika version berubah.
+       * Tambahkan kolom `submitted_at: Mapped[Optional[datetime]]`, `approved_at: Mapped[Optional[datetime]]`, `diubah_pada: Mapped[datetime]` (UTC, default & onupdate), dan `catatan_revisi: Mapped[Optional[str]]`.
+     - Buat 2 model baru di `app/models/krs.py`:
+       * `KRSLog` (`krs_log`): `id` (PK), `krs_id` (FK `krs.id`), `aksi` (String(30), mis. "submit"/"approve"/"revise"), `oleh` (String(50)), `catatan` (Text, nullable), `created_at` (DateTime UTC).
+       * `Notifikasi` (`notifikasi`): `id` (PK), `nim` (FK `calon_mahasiswa.nim`), `pesan` (Text), `dibaca` (Boolean, default False), `created_at` (DateTime UTC).
+  2. Buat migrasi Alembic baru (`down_revision = "20261220_0004"`) untuk menambah kolom-kolom baru di `krs` serta membuat tabel `krs_log` dan `notifikasi`, lengkap dengan `upgrade()` dan `downgrade()` yang aman di SQLite (`render_as_batch`) dan MySQL.
+  3. Larangan: jangan gunakan rangkaian `if` untuk tabel transisi; jangan ubah status langsung di luar `transition()`.
 
+  Format output: kode per file, lalu penjelasan singkat cara kerja `version_id_col` dan kenapa `transition()` dipisah dari `cek_transisi()`.
+  ```
+- **Output ringkas:**
+  1. Pembaruan [app/models/krs.py](file:///home/zainun/git/istn/sevima-mini/app/models/krs.py) dan ekspor pada [app/models/__init__.py](file:///home/zainun/git/istn/sevima-mini/app/models/__init__.py):
+     - Penambahan `TransitionError`, tabel transisi `TRANSISI: dict[tuple[KRSStatus, str], frozenset[KRSStatus]]` tanpa rangkaian `if`, serta method `KRS.cek_transisi()` dan `KRS.transition()`.
+     - Penambahan kolom penguncian optimis `version: Mapped[int]` (`default=1`, `server_default=text("1")`, `nullable=False`) dengan `__mapper_args__ = {"version_id_col": version}` serta kolom `submitted_at`, `approved_at`, `diubah_pada` (UTC `default` & `onupdate`, `server_default=func.current_timestamp()`), dan `catatan_revisi`.
+     - Penambahan model `KRSLog` (`krs_log`, FK `krs.id ON DELETE CASCADE`, relasi `KRS.logs`) dan `Notifikasi` (`notifikasi`, FK `calon_mahasiswa.nim ON DELETE CASCADE`, `dibaca` default `False` dengan `server_default=false()`).
+  2. Migrasi Alembic baru [app/alembic/versions/20261220_0005_add_krs_workflow_columns_and_log_notifikasi.py](file:///home/zainun/git/istn/sevima-mini/app/alembic/versions/20261220_0005_add_krs_workflow_columns_and_log_notifikasi.py) (`down_revision = "20261220_0004"`):
+     - Menambahkan 5 kolom baru pada `krs` via `op.batch_alter_table()` (`recreate="always"` di SQLite untuk mendukung `DEFAULT CURRENT_TIMESTAMP`) disertai context manager `_sqlite_disable_fk_for_batch()` yang menonaktifkan sementara `PRAGMA foreign_keys` di luar transaksi aktif lalu memverifikasi `PRAGMA foreign_key_check` agar `DROP TABLE krs` oleh batch mode SQLite tidak memicu `ON DELETE CASCADE` yang menghapus baris `krs_detail`.
+     - Membuat tabel `krs_log` dan `notifikasi` lengkap dengan FK, PK, dan indeks; `downgrade()` menghapus `notifikasi` dan `krs_log` lebih dulu lalu menghapus 5 kolom `krs`.
+  3. **Verifikasi Menyeluruh:**
+     - Uji state machine penuh (`draft -> submitted -> revision -> submitted -> approved`, penolakan aktor/status ilegal dan status akhir `approved` dengan `TransitionError`), uji optimistic locking (`version` naik otomatis & sesi kedua dengan versi basi melempar `StaleDataError`), uji `KRSLog` dan `Notifikasi`.
+     - Uji migrasi SQLite pada DB berisi data `krs` + `krs_detail` (`upgrade head -> downgrade 20261220_0004 -> upgrade head`): seluruh baris anak `krs_detail` terjaga 100%; DDL offline MySQL (`alembic upgrade/downgrade --sql`) terverifikasi memakai `DEFAULT CURRENT_TIMESTAMP` dan `DEFAULT 1` yang valid di MySQL 5.7/8.0.
+     - Seluruh suite pengujian eksisting (`pytest -q`): **114/114 passed**.
+- **Keputusan Arsitektur Utama:**
+  1. **Table-Driven State Machine & Pemisahan `cek_transisi()` vs `transition()`:** Memisahkan validasi bebas efek samping (*fail-fast* sebelum pekerjaan mahal) dari satu-satunya titik mutasi `self.status`, dengan tabel `TRANSISI` deklaratif yang mudah diaudit tanpa percabangan `if/elif`.
+  2. **Proteksi Data Anak Saat Batch Migration SQLite & Cross-Dialect `CURRENT_TIMESTAMP`:** Penggunaan `_sqlite_disable_fk_for_batch()` mencegah kehilangan data `krs_detail` akibat cascade saat Alembic recreate tabel `krs` di SQLite, sedangkan `func.current_timestamp()` menggantikan `func.now()` agar DDL `DEFAULT CURRENT_TIMESTAMP` valid di SQLite maupun MySQL.
+- **Commit terkait:** `9465451` - `feat(krs): add KRS state machine, optimistic locking, KRSLog, Notifikasi, and migration 20261220_0005 [AI-Assisted]`
 
-
-
-
-
-
+### Refleksi (Observe - Plan - Act - Reflect)
+- **Observe:** Saat menguji migrasi pada SQLite berisi baris `krs` dan `krs_detail`, ditemukan dua jebakan produksi penting: (1) `batch_alter_table("krs", recreate="always")` dengan `PRAGMA foreign_keys = ON` secara diam-diam memicu `ON DELETE CASCADE` dan mengosongkan tabel `krs_detail`; (2) `sa.func.now()` mengompilasi `DEFAULT now()` di dialek MySQL yang tidak valid sebagai default kolom di MySQL 5.7/8.0.
+- **Plan:** Membungkus `batch_alter_table("krs")` pada SQLite dengan penghentian sementara `PRAGMA foreign_keys = OFF` di luar transaksi aktif (diikuti `PRAGMA foreign_key_check` setelahnya), serta mengganti `func.now()` menjadi `func.current_timestamp()` dan `server_default=sa.text("1")` agar DDL murni valid di SQLite maupun MySQL.
+- **Act:** Memperbarui `app/models/krs.py`, `app/models/__init__.py`, dan migrasi `20261220_0005`, memverifikasi ulang `upgrade`/`downgrade` SQLite berdata, DDL `--sql` MySQL, skenario `StaleDataError` + `TransitionError`, dan seluruh 114 tes pytest, lalu membuat commit.
+- **Reflect:** Menguji migrasi menggunakan data anak nyata (*populated DB*) dan meninjau SQL offline lintas dialek (`--sql` MySQL) berhasil menangkap potensi *silent data loss* dan error sintaks MySQL sebelum menyentuh lingkungan produksi.
 

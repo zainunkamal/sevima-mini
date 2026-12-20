@@ -45,6 +45,9 @@ class KRSContext:
     existing: list[MataKuliah]
     new_course: MataKuliah
     db: Session
+    # Opsional: cache hasil batch prasyarat belum lulus ({kode_mk: [nama_prasyarat]})
+    # agar mode collect-all (validate_krs) tetap bebas N+1 query.
+    unmet_prerequisites_cache: Optional[dict[str, list[str]]] = None
 
 
 class Validator(ABC):
@@ -105,12 +108,15 @@ class PrerequisiteValidator(Validator):
     """Memastikan seluruh prasyarat mata kuliah baru telah lulus sebelum semester berjalan."""
 
     def _check(self, ctx: KRSContext) -> ValidationResult:
-        belum_lulus = prasyarat_belum_lulus(
-            db=ctx.db,
-            nim=ctx.nim,
-            semester_aktif=ctx.semester,
-            kode_mk=ctx.new_course.kode_mk,
-        )
+        if ctx.unmet_prerequisites_cache is not None:
+            belum_lulus = ctx.unmet_prerequisites_cache.get(ctx.new_course.kode_mk, [])
+        else:
+            belum_lulus = prasyarat_belum_lulus(
+                db=ctx.db,
+                nim=ctx.nim,
+                semester_aktif=ctx.semester,
+                kode_mk=ctx.new_course.kode_mk,
+            )
         if belum_lulus:
             daftar_mk = ", ".join(belum_lulus)
             return ValidationResult(

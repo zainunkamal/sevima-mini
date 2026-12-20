@@ -1,6 +1,15 @@
+from app.services.krs_manager import (
+    CourseNotFoundError,
+    KRSError,
+    KRSManager,
+    KRSNotFoundError,
+    KRSStatusError,
+    KRSValidationError,
+)
 from app.services.krs_queries import (
     PRASYARAT_BELUM_LULUS_SQL,
     prasyarat_belum_lulus,
+    prasyarat_belum_lulus_batch,
     prasyarat_belum_lulus_raw,
 )
 from app.services.krs_validators import (
@@ -46,6 +55,13 @@ __all__ = [
     "PRASYARAT_BELUM_LULUS_SQL",
     "prasyarat_belum_lulus",
     "prasyarat_belum_lulus_raw",
+    "prasyarat_belum_lulus_batch",
+    "KRSError",
+    "KRSNotFoundError",
+    "KRSStatusError",
+    "KRSValidationError",
+    "CourseNotFoundError",
+    "KRSManager",
     "MAX_SKS",
     "ValidationResult",
     "KRSContext",

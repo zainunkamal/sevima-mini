@@ -104,3 +104,53 @@ def prasyarat_belum_lulus_raw(
         },
     ).scalars()
     return list(rows.all())
+
+
+def prasyarat_belum_lulus_batch(
+    db: Session,
+    nim: str,
+    semester_aktif: str,
+    kode_mk_list: list[str],
+) -> dict[str, list[str]]:
+    """Versi batch bebas N+1 dari ``prasyarat_belum_lulus()`` untuk banyak mata kuliah sekaligus.
+
+    Mengembalikan kamus ``{kode_mk: [nama_prasyarat_belum_lulus, ...]}`` dalam satu query
+    tunggal memakai pola ``NOT EXISTS`` dan perbandingan ``skala_nilai.bobot >= 2``.
+    """
+    if not kode_mk_list:
+        return {}
+
+    sudah_lulus_subq = (
+        select(1)
+        .select_from(KRS)
+        .join(KRSDetail, KRSDetail.krs_id == KRS.id)
+        .join(SkalaNilai, SkalaNilai.huruf == KRSDetail.nilai)
+        .where(
+            and_(
+                KRS.nim == nim,
+                KRS.semester < semester_aktif,
+                KRSDetail.kode_mk == prerequisite.c.kode_prasyarat,
+                KRSDetail.nilai.is_not(None),
+                SkalaNilai.bobot >= 2,
+            )
+        )
+        .correlate(prerequisite)
+    )
+
+    stmt = (
+        select(prerequisite.c.kode_mk, MataKuliah.nama)
+        .select_from(prerequisite)
+        .join(MataKuliah, MataKuliah.kode_mk == prerequisite.c.kode_prasyarat)
+        .where(
+            and_(
+                prerequisite.c.kode_mk.in_(kode_mk_list),
+                ~exists(sudah_lulus_subq),
+            )
+        )
+        .order_by(prerequisite.c.kode_mk.asc(), MataKuliah.nama.asc())
+    )
+
+    hasil: dict[str, list[str]] = {kode: [] for kode in kode_mk_list}
+    for kode_mk, nama_prasyarat in db.execute(stmt).all():
+        hasil[kode_mk].append(nama_prasyarat)
+    return hasil

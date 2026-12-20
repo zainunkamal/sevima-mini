@@ -1510,6 +1510,52 @@
 - **Act:** Memperbarui `app/schemas/krs.py`, `app/schemas/__init__.py`, dan `app/routers/krs.py`, memverifikasi 114/114 tes pytest serta 12/12 skenario live terhadap MySQL (termasuk verifikasi isi `krs_log` dan `notifikasi`), lalu membuat commit dan mencatatnya di log AI.
 - **Reflect:** Pengujian berurutan langsung terhadap server live dan MySQL (bukan hanya unit test) memastikan seluruh kontrak API, pesan error, kenaikan `version`, dan pencatatan audit `krs_log`/`notifikasi` bekerja konsisten end-to-end.
 
+---
+
+### Prompt #5 (versi: V5 - Suite Pengujian Workflow KRS, Rollback Atomicity, Optimistic Locking & API FastAPI)
+- **Tanggal / alat AI:** 20 Desember 2026 / Antigravity (Gemini)
+- **Tujuan:** Membuat suite pengujian lengkap `tests/test_krs_workflow.py` (pola Arrange-Act-Assert) yang mencakup 2 tes berbasis contoh wajib (prasyarat Kalkulus 2 → Kalkulus 1 dan bentrok Senin pagi), integration test `KRSManager` + database (termasuk rollback atomicity pada kegagalan simpan `KRSLog`/`Notifikasi` dan optimistic lock layar basi), serta API test FastAPI (`403` dosen lain, `409` skip state/versi basi/edit saat terkunci).
+- **Prompt:**
+  ```text
+  Konteks:
+  Proyek SEVIMA Mini (pytest, fixture di `tests/conftest.py`, model di `app/models/krs.py`, service di `app/services/krs_manager.py`, API di `app/routers/krs.py`).
+
+  Tugas:
+  Buat file tes `tests/test_krs_workflow.py` (pola Arrange-Act-Assert, data dummy Budi & mata kuliah contoh):
+  1. Dua tes berbasis contoh wajib dari dokumen tugas:
+     - Menambah Kalkulus 2 (`MT201`) ke KRS mahasiswa yang belum lulus Kalkulus 1 (`MT101`) harus gagal; pastikan isi pesan error memuat `"Prasyarat tidak terpenuhi"` dan `"Kalkulus 1"`.
+     - Dua mata kuliah di hari Senin pagi dengan jam bertumpuk harus ditolak sebagai bentrok; pastikan isi pesan error menyebut kedua nama mata kuliah.
+  2. Integration test `KRSManager` + database test:
+     - `submit_krs` pada KRS kosong -> ditolak (`KRSValidationError`).
+     - `submit_krs` pada KRS valid -> status jadi `submitted`, `submitted_at` terisi, `KRSLog` tercatat.
+     - `submit_krs` dua kali -> `TransitionError` (409) tanpa menjalankan ulang validasi.
+     - `approve_krs` oleh dosen PA yang sah -> status `approved`, `approved_at`, `KRSLog`, dan `Notifikasi` semua tersimpan.
+     - Test rollback atomicity: simulasikan kegagalan saat menyimpan `KRSLog` atau `Notifikasi` di tengah `approve_krs` (mis. monkeypatch `db.add` atau flush error) -> pastikan transaksi di-rollback penuh: status tetap `submitted`, `approved_at` tetap `None`, tidak ada `KRSLog` maupun `Notifikasi` parsial.
+     - Test layar basi (optimistic lock): ambil `version`, ubah KRS (mis. tambah MK yang menaikkan `version` lewat `diubah_pada`), lalu panggil `approve_krs` dengan `version` lama -> harus raise `KRSLockError` (409).
+     - `revise_krs` tanpa catatan -> ditolak; dengan catatan -> status `revision`, lalu mahasiswa bisa `add_course` dan `submit_krs` ulang (`revision -> submitted`).
+  3. API test (TestClient FastAPI):
+     - Approve oleh dosen lain -> HTTP 403.
+     - Approve langsung dari `draft` -> HTTP 409.
+     - Approve dengan `version` lama -> HTTP 409.
+     - `add_course` / `remove_course` saat `submitted` atau `approved` -> HTTP 409.
+  ```
+- **Output ringkas:**
+  1. Berkas pengujian baru [tests/test_krs_workflow.py](file:///home/zainun/git/istn/sevima-mini/tests/test_krs_workflow.py) berisi **15 test case** berpola Arrange-Act-Assert menggunakan fixture `db`, `client`, dan `prodi_ti` dari [tests/conftest.py](file:///home/zainun/git/istn/sevima-mini/tests/conftest.py):
+     - 2 tes contoh wajib (`MT201` prasyarat `Kalkulus 1` & bentrok Senin pagi `Algoritma` vs `Pemrograman Dasar`).
+     - 8 integration test `KRSManager` (termasuk parametrize rollback atomik untuk kegagalan simpan `KRSLog` maupun `Notifikasi`, fail-fast submit ganda via spy `validate_krs`, layar basi optimistic lock, serta alur penuh `revise -> add_course -> submit` ulang).
+     - 5 API test `TestClient` (`403` dosen lain, `409` approve dari `draft`, `409` versi basi, serta `409` `POST`/`DELETE` MK saat status `submitted` dan `approved`).
+  2. **Hasil Eksekusi:** `pytest -v tests/test_krs_workflow.py` **15/15 passed**, dan seluruh suite `pytest -q` **129/129 passed**.
+- **Keputusan Arsitektur Utama:**
+  1. **Parametrized Atomicity Test (`KRSLog` & `Notifikasi`):** Menguji kegagalan simpan pada kedua entitas audit (`KRSLog` dan `Notifikasi`) dengan `monkeypatch.setattr(db, "add", ...)` dilanjutkan `db.expire_all()` agar verifikasi rollback membaca kondisi riil di database, bukan cache sesi di memori.
+- **Commit terkait:** `d527baf` - `test(krs): add Week 6 workflow, rollback atomicity, optimistic lock, and API tests [AI-Assisted]`
+
+### Refleksi (Observe - Plan - Act - Reflect)
+- **Observe:** Pengujian rollback atomik perlu melakukan `db.expire_all()` sebelum memeriksa status KRS di database agar objek yang sudah di-mutate di memori tidak mengelabui asersi, dan pengujian *fail-fast* submit ganda paling akurat diverifikasi dengan `patch.object(manager, "validate_krs")`.
+- **Plan:** Menyusun 15 test case terstruktur dalam 3 bagian (contoh wajib, integration `KRSManager`, dan API `TestClient`), membersihkan impor tidak terpakai, lalu menjalankan seluruh suite pytest.
+- **Act:** Membuat `tests/test_krs_workflow.py`, memverifikasi 15/15 tes workflow lulus dan 129/129 tes keseluruhan proyek lulus, lalu melakukan commit dan mencatatnya di log AI.
+- **Reflect:** Suite 15 test case ini mengunci seluruh kontrak perilaku Minggu 6 (pesan error spesifik, transisi state machine, atomisitas rollback, optimistic lock, dan kode HTTP 403/409) sehingga aman dari regresi di iterasi berikutnya.
+
+
 
 
 

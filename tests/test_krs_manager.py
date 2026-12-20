@@ -104,13 +104,13 @@ def katalog_mk(db: Session) -> dict[str, MataKuliah]:
 # ==============================================================================
 
 
-def test_krs_manager_bebas_fastapi_dan_belum_ada_submit_approve() -> None:
-    """KRSManager tidak boleh mengimpor FastAPI/HTTPException dan belum memiliki submit/approve."""
+def test_krs_manager_bebas_fastapi_dan_tidak_ubah_status_langsung() -> None:
+    """KRSManager tidak boleh mengimpor FastAPI/HTTPException dan tidak boleh mengubah `.status` langsung."""
     # Arrange
     source = Path("app/services/krs_manager.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
 
-    # Act & Assert: tidak ada import fastapi / HTTPException
+    # Act & Assert: tidak ada import fastapi / HTTPException maupun assignment langsung ke `.status`
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -119,9 +119,16 @@ def test_krs_manager_bebas_fastapi_dan_belum_ada_submit_approve() -> None:
             assert "fastapi" not in node.module.lower()
             for alias in node.names:
                 assert alias.name != "HTTPException"
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Attribute):
+                    assert target.attr != "status", "Perubahan status wajib lewat krs.transition()"
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Attribute):
+            assert node.target.attr != "status", "Perubahan status wajib lewat krs.transition()"
 
-    assert not hasattr(KRSManager, "submit_krs")
-    assert not hasattr(KRSManager, "approve_krs")
+    assert hasattr(KRSManager, "submit_krs")
+    assert hasattr(KRSManager, "approve_krs")
+    assert hasattr(KRSManager, "revise_krs")
 
 
 def test_dependency_injection_custom_validator(

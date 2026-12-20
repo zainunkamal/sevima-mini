@@ -1,22 +1,26 @@
-"""Layanan domain pengelolaan KRS (KRSManager) beserta custom domain exceptions.
+"""Layanan domain pengelolaan KRS (KRSManager) beserta alur persetujuan (workflow).
 
-Pola transaksi mengikuti standar Minggu 4:
+Pola transaksi mengikuti standar Minggu 4–6:
 - Atomic UPSERT sebelum SELECT ... FOR UPDATE (mencegah MySQL InnoDB Gap-Lock Deadlock 1213).
 - Retry terbatas untuk konflik lock sementara (MySQL 1213/1205 & SQLite database is locked).
-- Satu transaksi atomik (validasi + mutasi + commit sekali di akhir).
+- Penguncian optimis (`version_id_col`) + penanganan `StaleDataError` -> `KRSLockError`.
+- Satu transaksi atomik (validasi + mutasi + audit log + notifikasi + commit sekali di akhir).
 - Murni domain layer tanpa dependency ke FastAPI maupun HTTPException.
 """
 
 from __future__ import annotations
 
 import time
+from datetime import datetime, timezone
 from typing import Callable, TypeVar
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session, joinedload, selectinload
+from sqlalchemy.orm.attributes import flag_modified
+from sqlalchemy.orm.exc import StaleDataError
 
-from app.models.krs import KRS, KRSDetail, KRSStatus, MataKuliah
+from app.models.krs import KRS, KRSDetail, KRSLog, KRSStatus, MataKuliah, Notifikasi
 from app.models.pmb import CalonMahasiswa
 from app.services.krs_exceptions import (
     CourseNotFoundError,
@@ -40,6 +44,11 @@ EDITABLE_KRS_STATUSES: frozenset[KRSStatus] = frozenset(
     {KRSStatus.DRAFT, KRSStatus.REVISION}
 )
 
+# Pesan standar konflik versi optimis (StaleDataError).
+STALE_VERSION_MSG: str = (
+    "KRS berubah oleh transaksi lain; silakan muat ulang dan coba lagi."
+)
+
 # Batas percobaan ulang untuk konflik lock sementara (deadlock / lock wait / sqlite locked).
 MAX_LOCK_RETRIES: int = 3
 LOCK_RETRY_BASE_DELAY_SEC: float = 0.05
@@ -61,7 +70,7 @@ __all__ = [
 
 
 class KRSManager:
-    """Orkestrator domain pengelolaan isi KRS dengan penguncian baris & transaksi tunggal."""
+    """Orkestrator domain pengelolaan isi & workflow persetujuan KRS."""
 
     def __init__(
         self,
@@ -75,6 +84,7 @@ class KRSManager:
             else create_default_krs_validators()
         )
         self._chain: Validator = build_chain(self._validators)
+        self._use_current_read_on_validate: bool = False
 
     @staticmethod
     def _is_transient_lock_error(exc: OperationalError) -> bool:
@@ -101,13 +111,15 @@ class KRSManager:
                 self.db.rollback()
                 if not self._is_transient_lock_error(exc) or attempt >= MAX_LOCK_RETRIES:
                     if self._is_transient_lock_error(exc):
-                        raise KRSStatusError(
+                        raise KRSLockError(
                             "KRS sedang diproses transaksi lain (konflik kunci database). "
                             "Silakan coba kembali."
                         ) from exc
                     raise
                 time.sleep(LOCK_RETRY_BASE_DELAY_SEC * attempt)
-        raise KRSStatusError("Gagal memperoleh kunci transaksi KRS setelah beberapa percobaan.")
+        raise KRSLockError(
+            "Gagal memperoleh kunci transaksi KRS setelah beberapa percobaan."
+        )
 
     def _pastikan_mahasiswa_ber_nim(self, nim: str) -> None:
         """Memastikan NIM valid dan terdaftar pada tabel calon_mahasiswa."""
@@ -197,15 +209,43 @@ class KRSManager:
 
     @staticmethod
     def _pastikan_status_dapat_diubah(krs: KRS) -> None:
-        """Menolak mutasi jika status KRS bukan 'draft' atau 'revision'."""
+        """Menolak mutasi mata kuliah dengan KRSLockError jika status bukan 'draft'/'revision'."""
         if krs.status not in EDITABLE_KRS_STATUSES:
             status_str = (
                 krs.status.value if hasattr(krs.status, "value") else str(krs.status)
             )
-            raise KRSStatusError(
-                f"KRS berstatus '{status_str}' tidak dapat diubah; "
-                "perubahan hanya diizinkan pada status 'draft' atau 'revision'."
+            if krs.status == KRSStatus.SUBMITTED:
+                raise KRSLockError(
+                    "KRS berstatus 'submitted' sedang menunggu persetujuan dosen PA "
+                    "sehingga tidak dapat diubah; minta dosen PA mengembalikan KRS ke "
+                    "status 'revision' terlebih dahulu jika ingin mengubah mata kuliah."
+                )
+            if krs.status == KRSStatus.APPROVED:
+                raise KRSLockError(
+                    "KRS berstatus 'approved' sudah final dan terkunci; "
+                    "perubahan mata kuliah tidak lagi diizinkan."
+                )
+            raise KRSLockError(
+                f"KRS berstatus '{status_str}' sedang terkunci dan tidak dapat diubah; "
+                "ubah mata kuliah hanya saat status 'draft' atau 'revision'."
             )
+
+    @staticmethod
+    def _sentuh_versi_krs(krs: KRS, timestamp: datetime | None = None) -> datetime:
+        """Memperbarui `diubah_pada` (UTC) agar SQLAlchemy selalu menaikkan `krs.version`."""
+        now = timestamp if timestamp is not None else datetime.now(timezone.utc)
+        krs.diubah_pada = now
+        flag_modified(krs, "diubah_pada")
+        return now
+
+    def _muat_krs_eager(self, krs_id: int, fallback: KRS) -> KRS:
+        """Memuat ulang KRS beserta detail dan mata kuliah secara eager pasca-commit."""
+        loaded = self.db.scalar(
+            select(KRS)
+            .options(selectinload(KRS.details).joinedload(KRSDetail.mata_kuliah))
+            .where(KRS.id == krs_id)
+        )
+        return loaded if loaded is not None else fallback
 
     def _ambil_mk_dalam_krs(
         self,
@@ -215,8 +255,8 @@ class KRSManager:
     ) -> list[MataKuliah]:
         """Mengambil seluruh objek MataKuliah pada KRS (bebas N+1).
 
-        Jika ``current_read=True`` (wajib pada jalur mutasi ``add_course``), baris
-        ``krs_detail`` milik ``krs_id`` dibaca memakai locking read (``FOR UPDATE``)
+        Jika ``current_read=True`` (wajib pada jalur mutasi ``add_course``/``submit_krs``),
+        baris ``krs_detail`` milik ``krs_id`` dibaca memakai locking read (``FOR UPDATE``)
         agar di MySQL InnoDB ``REPEATABLE READ`` selalu membaca versi committed terbaru
         (menghindari stale MVCC snapshot / write skew), tanpa mengunci tabel master
         ``mata_kuliah`` sehingga mahasiswa lain tidak ikut terblokir.
@@ -275,6 +315,8 @@ class KRSManager:
 
             detail = KRSDetail(krs_id=krs.id, kode_mk=new_course.kode_mk)
             self.db.add(detail)
+            # Sentuh diubah_pada agar SQLAlchemy menaikkan krs.version setiap kali detail berubah
+            self._sentuh_versi_krs(krs)
             self.db.commit()
 
             # Satu query eager pasca-commit (menggantikan 2 lazy load expire_on_commit)
@@ -284,6 +326,9 @@ class KRSManager:
                 .where(KRSDetail.id == detail.id)
             )
             return loaded_detail if loaded_detail is not None else detail
+        except StaleDataError as exc:
+            self.db.rollback()
+            raise KRSLockError(STALE_VERSION_MSG) from exc
         except IntegrityError as exc:
             self.db.rollback()
             error_info = (str(exc.orig) if exc.orig else str(exc)).lower()
@@ -299,8 +344,8 @@ class KRSManager:
             raise KRSError(
                 "Terjadi pelanggaran integritas data saat menyimpan mata kuliah ke KRS."
             ) from exc
-        except KRSError:
-            # Lepas lock dan batalkan inisialisasi KRS baru (jika ada) saat validasi/penjaga gagal
+        except Exception:
+            # Lepas lock dan batalkan inisialisasi KRS baru (jika ada) saat gagal
             self.db.rollback()
             raise
 
@@ -308,7 +353,8 @@ class KRSManager:
         """Menambahkan satu mata kuliah ke KRS dalam satu transaksi atomik.
 
         Alur: atomic UPSERT + kunci KRS -> cek status draft/revision -> ambil MataKuliah ->
-        jalankan rantai validator (fail-fast) -> insert KRSDetail -> commit sekali.
+        jalankan rantai validator (fail-fast) -> insert KRSDetail + sentuh diubah_pada
+        (menaikkan version) -> commit sekali.
         """
         return self._run_with_lock_retry(
             lambda: self._add_course_once(nim, semester, kode_mk)
@@ -332,8 +378,13 @@ class KRSManager:
                 )
 
             self.db.delete(detail)
+            # Sentuh diubah_pada agar SQLAlchemy menaikkan krs.version setiap kali detail berubah
+            self._sentuh_versi_krs(krs)
             self.db.commit()
-        except KRSError:
+        except StaleDataError as exc:
+            self.db.rollback()
+            raise KRSLockError(STALE_VERSION_MSG) from exc
+        except Exception:
             self.db.rollback()
             raise
 
@@ -341,6 +392,235 @@ class KRSManager:
         """Menghapus satu mata kuliah dari KRS dalam satu transaksi atomik."""
         self._run_with_lock_retry(
             lambda: self._remove_course_once(nim, semester, kode_mk)
+        )
+
+    def _submit_krs_once(
+        self,
+        nim: str,
+        semester: str,
+        requester_nim: str | None = None,
+    ) -> KRS:
+        try:
+            # 1. Kunci baris KRS terlebih dahulu sebelum memeriksa status
+            krs = self._krs_terkunci(nim, semester, create_if_missing=False)
+
+            # 2. Fail-fast: periksa aturan transisi SEBELUM menjalankan validasi mahal
+            krs.cek_transisi(KRSStatus.SUBMITTED, "mahasiswa")
+
+            # 3. Tolak KRS kosong (gunakan current_read agar InnoDB membaca detail terbaru)
+            existing_courses = self._ambil_mk_dalam_krs(krs.id, current_read=True)
+            if len(existing_courses) == 0:
+                raise KRSValidationError(
+                    "KRS tidak dapat diajukan karena belum memiliki mata kuliah. "
+                    "Tambahkan minimal satu mata kuliah sebelum mengajukan KRS."
+                )
+
+            # 4. Jalankan validate_krs (mode collect-all) dan kumpulkan SEMUA kesalahan
+            self._use_current_read_on_validate = True
+            try:
+                errors = self.validate_krs(nim, semester)
+            finally:
+                self._use_current_read_on_validate = False
+
+            if errors:
+                ringkasan = "; ".join(
+                    f"[{err['kode_mk']}] {err['message']}" for err in errors
+                )
+                raise KRSValidationError(
+                    f"KRS belum dapat diajukan karena ditemukan {len(errors)} "
+                    f"kesalahan validasi: {ringkasan}"
+                )
+
+            # 5. Jalankan transisi status melalui krs.transition(...) + catat audit
+            now = datetime.now(timezone.utc)
+            krs.transition(KRSStatus.SUBMITTED, "mahasiswa")
+            krs.submitted_at = now
+            self._sentuh_versi_krs(krs, now)
+
+            self.db.add(
+                KRSLog(
+                    krs_id=krs.id,
+                    aksi="submit",
+                    oleh=requester_nim if requester_nim is not None else nim,
+                    catatan=None,
+                )
+            )
+
+            # 6. Commit SEKALI di akhir transaksi
+            self.db.commit()
+            return self._muat_krs_eager(krs.id, krs)
+        except StaleDataError as exc:
+            self.db.rollback()
+            raise KRSLockError(STALE_VERSION_MSG) from exc
+        except Exception:
+            self.db.rollback()
+            raise
+
+    def submit_krs(
+        self,
+        nim: str,
+        semester: str,
+        requester_nim: str | None = None,
+    ) -> KRS:
+        """Mengajukan KRS mahasiswa (draft/revision -> submitted) dalam satu transaksi atomik."""
+        if requester_nim is not None and requester_nim != nim:
+            raise ForbiddenError(
+                "Anda bukan pemilik KRS ini; mahasiswa hanya dapat mengajukan KRS miliknya sendiri."
+            )
+
+        return self._run_with_lock_retry(
+            lambda: self._submit_krs_once(nim, semester, requester_nim)
+        )
+
+    def _approve_krs_once(
+        self,
+        nim: str,
+        semester: str,
+        dosen_pa_id: str,
+        version: int,
+    ) -> KRS:
+        try:
+            # 1. Kunci baris KRS (with_for_update)
+            krs = self._krs_terkunci(nim, semester, create_if_missing=False)
+
+            # 2. Lapis 2 (Kepemilikan): pastikan dosen PA terdaftar & cocok
+            if not krs.dosen_pa or krs.dosen_pa != dosen_pa_id:
+                raise ForbiddenError(
+                    "Anda bukan dosen PA mahasiswa ini; hanya dosen PA yang terdaftar "
+                    "yang dapat menyetujui KRS."
+                )
+
+            # 3. Penguncian optimis: pastikan versi belum berubah sejak halaman dibuka
+            if krs.version != version:
+                raise KRSLockError(
+                    "KRS telah berubah sejak halaman dibuka; silakan muat ulang sebelum menyetujui."
+                )
+
+            # 4. Lapis 1 (Peran + Status): transisi wajib melalui krs.transition(...)
+            now = datetime.now(timezone.utc)
+            krs.transition(KRSStatus.APPROVED, "dosen_pa")
+            krs.approved_at = now
+            self._sentuh_versi_krs(krs, now)
+
+            # 5. Catat KRSLog dan Notifikasi dalam transaksi yang sama (tanpa kirim email)
+            self.db.add(
+                KRSLog(
+                    krs_id=krs.id,
+                    aksi="approve",
+                    oleh=dosen_pa_id,
+                    catatan=None,
+                )
+            )
+            self.db.add(
+                Notifikasi(
+                    nim=nim,
+                    pesan=(
+                        f"KRS semester {semester} Anda telah disetujui oleh dosen PA "
+                        f"({dosen_pa_id})."
+                    ),
+                )
+            )
+
+            # 6. Commit SEKALI di akhir transaksi
+            self.db.commit()
+            return self._muat_krs_eager(krs.id, krs)
+        except StaleDataError as exc:
+            self.db.rollback()
+            raise KRSLockError(STALE_VERSION_MSG) from exc
+        except Exception:
+            self.db.rollback()
+            raise
+
+    def approve_krs(
+        self,
+        nim: str,
+        semester: str,
+        dosen_pa_id: str,
+        version: int,
+    ) -> KRS:
+        """Menyetujui KRS mahasiswa (submitted -> approved) oleh dosen PA terdaftar."""
+        return self._run_with_lock_retry(
+            lambda: self._approve_krs_once(nim, semester, dosen_pa_id, version)
+        )
+
+    def _revise_krs_once(
+        self,
+        nim: str,
+        semester: str,
+        dosen_pa_id: str,
+        catatan: str,
+        version: int | None = None,
+    ) -> KRS:
+        try:
+            # 1. Kunci baris KRS (with_for_update)
+            krs = self._krs_terkunci(nim, semester, create_if_missing=False)
+
+            # 2. Lapis 2 (Kepemilikan): pastikan dosen PA terdaftar & cocok (403)
+            if not krs.dosen_pa or krs.dosen_pa != dosen_pa_id:
+                raise ForbiddenError(
+                    "Anda bukan dosen PA mahasiswa ini; hanya dosen PA yang terdaftar "
+                    "yang dapat meminta revisi KRS."
+                )
+
+            # 3. Penguncian optimis: cek versi jika diberikan (409)
+            if version is not None and krs.version != version:
+                raise KRSLockError(
+                    "KRS telah berubah sejak halaman dibuka; silakan muat ulang sebelum meminta revisi."
+                )
+
+            # 4. Validasi catatan revisi tidak boleh kosong/whitespace (400)
+            catatan_bersih = catatan.strip() if isinstance(catatan, str) else ""
+            if not catatan_bersih:
+                raise KRSValidationError(
+                    "Catatan revisi wajib diisi dan tidak boleh kosong."
+                )
+
+            # 5. Lapis 1 (Peran + Status): transisi wajib melalui krs.transition(...)
+            now = datetime.now(timezone.utc)
+            krs.transition(KRSStatus.REVISION, "dosen_pa")
+            krs.catatan_revisi = catatan_bersih
+            self._sentuh_versi_krs(krs, now)
+
+            # 6. Catat KRSLog dan Notifikasi dalam transaksi yang sama
+            self.db.add(
+                KRSLog(
+                    krs_id=krs.id,
+                    aksi="revise",
+                    oleh=dosen_pa_id,
+                    catatan=catatan_bersih,
+                )
+            )
+            self.db.add(
+                Notifikasi(
+                    nim=nim,
+                    pesan=(
+                        f"KRS semester {semester} perlu direvisi sesuai arahan dosen PA "
+                        f"({dosen_pa_id}): {catatan_bersih}"
+                    ),
+                )
+            )
+
+            # 7. Commit SEKALI di akhir transaksi
+            self.db.commit()
+            return self._muat_krs_eager(krs.id, krs)
+        except StaleDataError as exc:
+            self.db.rollback()
+            raise KRSLockError(STALE_VERSION_MSG) from exc
+        except Exception:
+            self.db.rollback()
+            raise
+
+    def revise_krs(
+        self,
+        nim: str,
+        semester: str,
+        dosen_pa_id: str,
+        catatan: str,
+        version: int | None = None,
+    ) -> KRS:
+        """Mengembalikan KRS mahasiswa ke status revisi (submitted -> revision) dengan catatan."""
+        return self._run_with_lock_retry(
+            lambda: self._revise_krs_once(nim, semester, dosen_pa_id, catatan, version)
         )
 
     def validate_krs(self, nim: str, semester: str) -> list[dict]:
@@ -362,7 +642,10 @@ class KRSManager:
                 f"KRS untuk NIM '{nim}' pada semester '{semester}' tidak ditemukan."
             )
 
-        courses = self._ambil_mk_dalam_krs(krs.id)
+        courses = self._ambil_mk_dalam_krs(
+            krs.id,
+            current_read=self._use_current_read_on_validate,
+        )
         if not courses:
             return []
 

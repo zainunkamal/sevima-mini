@@ -1555,6 +1555,44 @@
 - **Act:** Membuat `tests/test_krs_workflow.py`, memverifikasi 15/15 tes workflow lulus dan 129/129 tes keseluruhan proyek lulus, lalu melakukan commit dan mencatatnya di log AI.
 - **Reflect:** Suite 15 test case ini mengunci seluruh kontrak perilaku Minggu 6 (pesan error spesifik, transisi state machine, atomisitas rollback, optimistic lock, dan kode HTTP 403/409) sehingga aman dari regresi di iterasi berikutnya.
 
+---
+
+### Prompt #6 (versi: V6 - Property-Based Testing `SKSValidator` Asli dengan Hypothesis)
+- **Tanggal / alat AI:** 20 Desember 2026 / Antigravity (Gemini)
+- **Tujuan:** Membuat property-based test pertama di `tests/test_krs_properties.py` menggunakan `hypothesis` (`max_examples=1000`, `deadline=None`) yang menguji `SKSValidator` asli di memori tanpa database maupun fixture `function`-scoped, lengkap dengan dua asersi per langkah (invarian `<= MAX_SKS` dan validitas alasan penolakan `total_sebelum + sks > MAX_SKS`).
+- **Prompt:**
+  ```text
+  Konteks:
+  Melanjutkan proyek SEVIMA Mini dengan `SKSValidator`, `KRSContext`, dan `MAX_SKS = 24` di `app/services/krs_validators.py`. Paket `hypothesis` digunakan untuk property-based testing.
+
+  Tugas:
+  Buat file `tests/test_krs_properties.py` berisi property-based test pertama untuk `SKSValidator` ASLI (BUKAN tes yang cuma menjumlahkan list acak lalu assert <= 24, itu jebakan yang hanya menguji generator):
+  - Strategi: `st.lists(st.integers(min_value=1, max_value=4), max_size=40)`.
+  - Dekorator: `@settings(max_examples=1000, deadline=None)`.
+  - Tanpa database & tanpa fixture pytest berlingkup `function`: buat objek `SimpleNamespace` / `FakeMataKuliah` di memori, lalu jalankan `SKSValidator()._check(KRSContext(...))` sambil mensimulasikan mahasiswa menambahkan mata kuliah satu per satu; jika `hasil.ok` maka masukkan ke list `diterima`.
+  - Wajib memiliki DUA assert pada setiap langkah:
+    1. Properti utama: `sum(m.sks for m in diterima) <= MAX_SKS`.
+    2. Assert alasan penolakan: jika `not hasil.ok`, wajib `total_sebelum + sks > MAX_SKS` (mencegah validator rusak yang selalu menolak semua MK dianggap lulus).
+  - Tambahkan komentar singkat menjelaskan mengapa tes Hypothesis ini tidak memakai database dan tidak memakai fixture `function`-scoped.
+  ```
+- **Output ringkas:**
+  1. Berkas baru [tests/test_krs_properties.py](file:///home/zainun/git/istn/sevima-mini/tests/test_krs_properties.py) dengan `test_sks_validator_tidak_pernah_melampaui_batas_dan_tidak_menolak_sembarangan`:
+     - Memakai strategi `st.lists(st.integers(min_value=1, max_value=4), max_size=40)` dan `@settings(max_examples=1000, deadline=None)`.
+     - Membangun objek `SimpleNamespace` di memori (`db=None`) dan mengeksekusi `SKSValidator()._check(KRSContext(...))` secara inkremental per mata kuliah.
+     - Menegakkan kedua asersi di setiap iterasi: `sum(m.sks for m in diterima) <= MAX_SKS` serta saat ditolak wajib `total_sebelum + sks > MAX_SKS`.
+     - Dokumentasi modul menjelaskan alasan bebas database dan bebas fixture `function`-scoped (performa 1.000 contoh & menghindari `HealthCheck.function_scoped_fixture` / kebocoran state antar-contoh).
+  2. **Hasil Eksekusi:** `pytest -v --hypothesis-show-statistics tests/test_krs_properties.py` lulus **1.000 passing, 0 failing** (~0–4 ms per contoh, total 4,22 detik).
+- **Keputusan Arsitektur Utama:**
+  1. **Dual-Assertion Property Testing (Soundness + Completeness):** Asersi kedua (`total_sebelum + sks > MAX_SKS` saat `not hasil.ok`) mencegah *vacuous pass* di mana validator rusak yang selalu menolak semua MK tetap terlihat memenuhi `sum <= MAX_SKS`.
+- **Commit terkait:** `012bb33` - `test(krs): add Hypothesis property-based test for SKSValidator (1000 examples) [AI-Assisted]`
+
+### Refleksi (Observe - Plan - Act - Reflect)
+- **Observe:** Property-based test yang hanya menguji batas atas (`<= 24`) rentan lolos secara palsu jika implementasi validator terlalu ketat atau selalu menolak; di sisi lain, menghubungkan Hypothesis dengan fixture `db` berlingkup `function` akan memperlambat ribuan iterasi dan menyebabkan kebocoran state.
+- **Plan:** Menguji kelas domain `SKSValidator` asli secara murni di memori memakai `SimpleNamespace` atas 1.000 urutan acak, dengan dua asersi komplementer (batas atas + validitas penolakan).
+- **Act:** Membuat `tests/test_krs_properties.py`, memverifikasi 1.000 contoh Hypothesis dengan `--hypothesis-show-statistics`, lalu melakukan commit dan pencatatan log AI.
+- **Reflect:** Isolasi logika domain dari database (yang sudah kita jaga sejak Minggu 5 pada `krs_validators.py`) langsung terbayar: 1.000 skenario acak terverifikasi penuh dalam ~4 detik tanpa setup DB.
+
+
 
 
 

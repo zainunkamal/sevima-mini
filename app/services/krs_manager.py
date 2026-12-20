@@ -18,6 +18,16 @@ from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.models.krs import KRS, KRSDetail, KRSStatus, MataKuliah
 from app.models.pmb import CalonMahasiswa
+from app.services.krs_exceptions import (
+    CourseNotFoundError,
+    ForbiddenError,
+    KRSError,
+    KRSLockError,
+    KRSNotFoundError,
+    KRSStatusError,
+    KRSValidationError,
+    TransitionError,
+)
 from app.services.krs_validators import (
     KRSContext,
     Validator,
@@ -36,25 +46,18 @@ LOCK_RETRY_BASE_DELAY_SEC: float = 0.05
 
 T = TypeVar("T")
 
-
-class KRSError(Exception):
-    """Base exception untuk seluruh kesalahan domain KRS."""
-
-
-class KRSNotFoundError(KRSError):
-    """Dilempar ketika mahasiswa (NIM) atau entitas KRS tidak ditemukan."""
-
-
-class KRSStatusError(KRSError):
-    """Dilempar ketika operasi tidak diizinkan pada status KRS saat ini atau sedang terkunci."""
-
-
-class KRSValidationError(KRSError):
-    """Dilempar ketika penambahan mata kuliah melanggar aturan validasi KRS."""
-
-
-class CourseNotFoundError(KRSError):
-    """Dilempar ketika mata kuliah tidak ditemukan di katalog atau di dalam KRS."""
+__all__ = [
+    "KRSError",
+    "KRSValidationError",
+    "ForbiddenError",
+    "KRSNotFoundError",
+    "CourseNotFoundError",
+    "TransitionError",
+    "KRSLockError",
+    "KRSStatusError",
+    "KRSManager",
+    "EDITABLE_KRS_STATUSES",
+]
 
 
 class KRSManager:

@@ -4,6 +4,7 @@ from fastapi.responses import JSONResponse
 
 from app.routers.krs import router as krs_router
 from app.routers.pmb import router as pmb_router
+from app.services.krs_exceptions import KRSError
 
 app = FastAPI(
     title="SEVIMA Mini - Sistem Informasi Akademik",
@@ -49,6 +50,16 @@ async def validation_exception_handler(
             "detail": "Data pendaftaran yang dikirimkan tidak valid",
             "errors": friendly_errors,
         },
+    )
+
+
+# Handler global polimorfik untuk seluruh domain exception modul KRS.
+# Setiap subclass KRSError mendeklarasikan atribut integer `status_code` (400/403/404/409).
+@app.exception_handler(KRSError)
+async def krs_exception_handler(request: Request, exc: KRSError) -> JSONResponse:
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"detail": str(exc)},
     )
 
 

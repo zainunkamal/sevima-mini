@@ -1,28 +1,12 @@
-from app.services.krs_manager import (
+from app.services.krs_exceptions import (
     CourseNotFoundError,
+    ForbiddenError,
     KRSError,
-    KRSManager,
+    KRSLockError,
     KRSNotFoundError,
     KRSStatusError,
     KRSValidationError,
-)
-from app.services.krs_queries import (
-    PRASYARAT_BELUM_LULUS_SQL,
-    prasyarat_belum_lulus,
-    prasyarat_belum_lulus_batch,
-    prasyarat_belum_lulus_raw,
-)
-from app.services.krs_validators import (
-    MAX_SKS,
-    ConflictValidator,
-    DuplicateValidator,
-    KRSContext,
-    PrerequisiteValidator,
-    SKSValidator,
-    ValidationResult,
-    Validator,
-    build_chain,
-    create_default_krs_validators,
+    TransitionError,
 )
 
 _PMB_EXPORTS = {
@@ -34,14 +18,50 @@ _PMB_EXPORTS = {
     "NimLimitExceededError",
 }
 
+_KRS_MANAGER_EXPORTS = {
+    "KRSManager",
+}
+
+_KRS_QUERIES_EXPORTS = {
+    "PRASYARAT_BELUM_LULUS_SQL",
+    "prasyarat_belum_lulus",
+    "prasyarat_belum_lulus_raw",
+    "prasyarat_belum_lulus_batch",
+}
+
+_KRS_VALIDATORS_EXPORTS = {
+    "MAX_SKS",
+    "ValidationResult",
+    "KRSContext",
+    "Validator",
+    "DuplicateValidator",
+    "SKSValidator",
+    "PrerequisiteValidator",
+    "ConflictValidator",
+    "build_chain",
+    "create_default_krs_validators",
+}
+
 
 def __getattr__(name: str):
-    # Lazy import modul PMB agar import submodule murni (krs_queries, krs_validators)
-    # tidak menarik dependency FastAPI/HTTP secara transitif.
+    # Lazy import submodule agar `from app.services.krs_exceptions import ...`
+    # dari `app/models/krs.py` bebas circular import dan tidak menarik FastAPI.
     if name in _PMB_EXPORTS:
         from app.services import pmb
 
         return getattr(pmb, name)
+    if name in _KRS_MANAGER_EXPORTS:
+        from app.services import krs_manager
+
+        return getattr(krs_manager, name)
+    if name in _KRS_QUERIES_EXPORTS:
+        from app.services import krs_queries
+
+        return getattr(krs_queries, name)
+    if name in _KRS_VALIDATORS_EXPORTS:
+        from app.services import krs_validators
+
+        return getattr(krs_validators, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -57,10 +77,13 @@ __all__ = [
     "prasyarat_belum_lulus_raw",
     "prasyarat_belum_lulus_batch",
     "KRSError",
-    "KRSNotFoundError",
-    "KRSStatusError",
     "KRSValidationError",
+    "ForbiddenError",
+    "KRSNotFoundError",
     "CourseNotFoundError",
+    "TransitionError",
+    "KRSLockError",
+    "KRSStatusError",
     "KRSManager",
     "MAX_SKS",
     "ValidationResult",

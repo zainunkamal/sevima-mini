@@ -1,13 +1,14 @@
 """Router tipis FastAPI untuk modul Kartu Rencana Studi (KRS).
 
-Router ini HANYA bertugas menerima request, mendelegasikan ke KRSManager,
-dan menerjemahkan domain exception menjadi HTTPException (404/409/400).
+Router ini HANYA bertugas menerima request dan mendelegasikan ke KRSManager.
+Translasi domain exception (`KRSError` dan turunannya) ke respons HTTP
+ditangani secara polimorfik oleh global exception handler di `app/main.py`.
 Tidak ada business logic di dalam router.
 """
 
-from typing import Annotated, NoReturn
+from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Response, status
+from fastapi import APIRouter, Depends, Path, Response, status
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -17,14 +18,7 @@ from app.schemas.krs import (
     KRSOut,
     KRSValidationReportOut,
 )
-from app.services.krs_manager import (
-    CourseNotFoundError,
-    KRSError,
-    KRSManager,
-    KRSNotFoundError,
-    KRSStatusError,
-    KRSValidationError,
-)
+from app.services.krs_manager import KRSManager
 
 router = APIRouter(prefix="/api/krs", tags=["Kartu Rencana Studi (KRS)"])
 
@@ -45,29 +39,6 @@ KodeMKPath = Annotated[
     str,
     Path(min_length=1, max_length=10, description="Kode mata kuliah (mis. 'IF101')"),
 ]
-
-
-def _handle_krs_error(exc: KRSError) -> NoReturn:
-    """Menerjemahkan domain exception dari KRSManager menjadi HTTPException."""
-    if isinstance(exc, (CourseNotFoundError, KRSNotFoundError)):
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=str(exc),
-        ) from exc
-    if isinstance(exc, KRSStatusError):
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=str(exc),
-        ) from exc
-    if isinstance(exc, KRSValidationError):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        ) from exc
-    raise HTTPException(
-        status_code=status.HTTP_400_BAD_REQUEST,
-        detail=str(exc),
-    ) from exc
 
 
 @router.post(
@@ -115,14 +86,11 @@ def add_course(
     db: Session = Depends(get_db),
 ) -> KRSDetailOut:
     """Mendelegasikan penambahan mata kuliah ke KRSManager.add_course()."""
-    try:
-        return KRSManager(db).add_course(
-            nim=payload.nim,
-            semester=payload.semester,
-            kode_mk=payload.kode_mk,
-        )
-    except KRSError as exc:
-        _handle_krs_error(exc)
+    return KRSManager(db).add_course(
+        nim=payload.nim,
+        semester=payload.semester,
+        kode_mk=payload.kode_mk,
+    )
 
 
 @router.delete(
@@ -164,11 +132,8 @@ def remove_course(
     db: Session = Depends(get_db),
 ) -> Response:
     """Mendelegasikan penghapusan mata kuliah ke KRSManager.remove_course()."""
-    try:
-        KRSManager(db).remove_course(nim=nim, semester=semester, kode_mk=kode_mk)
-        return Response(status_code=status.HTTP_204_NO_CONTENT)
-    except KRSError as exc:
-        _handle_krs_error(exc)
+    KRSManager(db).remove_course(nim=nim, semester=semester, kode_mk=kode_mk)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get(
@@ -199,17 +164,14 @@ def validate_krs(
     db: Session = Depends(get_db),
 ) -> KRSValidationReportOut:
     """Mendelegasikan validasi menyeluruh ke KRSManager.validate_krs()."""
-    try:
-        errors = KRSManager(db).validate_krs(nim=nim, semester=semester)
-        return KRSValidationReportOut(
-            nim=nim,
-            semester=semester,
-            valid=len(errors) == 0,
-            total_errors=len(errors),
-            errors=errors,
-        )
-    except KRSError as exc:
-        _handle_krs_error(exc)
+    errors = KRSManager(db).validate_krs(nim=nim, semester=semester)
+    return KRSValidationReportOut(
+        nim=nim,
+        semester=semester,
+        valid=len(errors) == 0,
+        total_errors=len(errors),
+        errors=errors,
+    )
 
 
 @router.get(
@@ -237,7 +199,4 @@ def get_krs(
     db: Session = Depends(get_db),
 ) -> KRSOut:
     """Mendelegasikan pengambilan isi KRS ke KRSManager.get_krs()."""
-    try:
-        return KRSManager(db).get_krs(nim=nim, semester=semester)
-    except KRSError as exc:
-        _handle_krs_error(exc)
+    return KRSManager(db).get_krs(nim=nim, semester=semester)

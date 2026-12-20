@@ -23,6 +23,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
+from app.services.krs_exceptions import TransitionError
 
 if TYPE_CHECKING:
     from app.models.pmb import CalonMahasiswa
@@ -31,10 +32,6 @@ if TYPE_CHECKING:
 def _utcnow() -> datetime:
     """Mengembalikan timestamp UTC saat ini (timezone-aware)."""
     return datetime.now(timezone.utc)
-
-
-class TransitionError(Exception):
-    """Dilempar ketika transisi status KRS tidak valid menurut tabel TRANSISI."""
 
 
 class KRSStatus(str, enum.Enum):

@@ -1670,6 +1670,61 @@
 - **Act:** Membuat `tests/test_krs_state_machine.py`, memverifikasi 81/81 unit test lulus dalam 1 detik, lalu membuat commit dan mencatatnya di log AI.
 - **Reflect:** Pengujian matriks exhaustif pada objek domain murni di memori memberi cakupan 100% atas state machine dalam 1 detik tanpa biaya setup basis data.
 
+---
+
+### Prompt #9 (versi: V9 - Audit Kritis 12 Butir Implementasi Minggu 6 & Perbaikan Menyeluruh)
+- **Tanggal / alat AI:** 20 Desember 2026 / Antigravity (Gemini)
+- **Tujuan:** Melakukan audit kritis 12 butir risiko atas seluruh implementasi Minggu 6 (`app/models/krs.py`, migrasi `0005`, `krs_exceptions.py`, `krs_manager.py`, `schemas/krs.py`, `routers/krs.py`, `main.py`, serta seluruh file tes Minggu 6), kemudian memperbaiki seluruh temuan yang dapat ditangani di kode beserta penambahan tes regresi keras.
+- **Prompt:**
+  ```text
+  Tinjau seluruh implementasi Minggu 6 pada proyek SEVIMA Mini (`app/models/krs.py`, migrasi Alembic `0005`, `app/services/krs_exceptions.py`, `app/services/krs_manager.py`, `app/schemas/krs.py`, `app/routers/krs.py`, `app/main.py`, dan semua file tes Minggu 6).
+
+  Sebutkan kelemahan terbesar, diurutkan dari yang paling berisiko. Periksa khusus 12 hal berikut:
+  1. Transisi ilegal yang terlewat (terutama `draft -> approved` dan `revision -> approved`).
+  2. Approve/revise oleh dosen yang BUKAN `krs.dosen_pa` mahasiswa tersebut.
+  3. KRS kosong bisa di-submit.
+  4. Ada kode yang mengubah `krs.status = ...` secara langsung melewati `krs.transition()`.
+  5. Notifikasi/email dikirim di tengah transaksi (bukan simpan baris DB).
+  6. Posisi `commit()` / `rollback()` salah tempat (mis. `ForbiddenError` tidak rollback).
+  7. Ada method mutasi KRS (`add_course`, `remove_course`, `submit_krs`, `approve_krs`, `revise_krs`) yang tidak mengunci baris KRS (`with_for_update`), atau memeriksa status SEBELUM kunci didapat.
+  8. `krs.version` tidak naik saat `krs_detail` ditambah/dihapus.
+  9. `StaleDataError` tidak diterjemahkan menjadi `KRSLockError` (409).
+  10. Property-based test Hypothesis hanya menguji generator atau lupa assert kedua (penolakan harus beralasan).
+  11. Pemeriksa bentrok pada Hypothesis menyalin logika `ConflictValidator` (tidak independen).
+  12. Perbedaan perilaku locking antara SQLite dan MySQL.
+
+  [Dilanjutkan instruksi pengguna:]
+  kamu fix kemudian kamu commit dan buatkan ai-usage-log
+  ```
+- **Output ringkas:**
+  1. **Guard Mutasi Status di Level Model** ([app/models/krs.py](file:///home/zainun/git/istn/sevima-mini/app/models/krs.py)):
+     - Menambahkan `@validates("status")` (`_guard_status_mutation`) dengan flag internal `_in_transition` pada `KRS.transition()` sehingga segala upaya mutasi langsung `krs.status = ...` di luar `transition()` otomatis melempar `TransitionError` pada level objek Python/ORM.
+     - Menyelaraskan 2 tes lama Minggu 5 ([tests/test_krs_manager.py](file:///home/zainun/git/istn/sevima-mini/tests/test_krs_manager.py) & [tests/test_api_krs.py](file:///home/zainun/git/istn/sevima-mini/tests/test_api_krs.py)) agar mengubah status lewat `krs.transition(...)`.
+  2. **Perbaikan Locking, Rollback, Thread-Safety, & Urutan Cek di `KRSManager`** ([app/services/krs_manager.py](file:///home/zainun/git/istn/sevima-mini/app/services/krs_manager.py)):
+     - Memindahkan `_krs_terkunci()` ke dalam blok `try:` pada `_add_course_once` dan `_remove_course_once` agar kegagalan apa pun (termasuk `KRSNotFoundError`) selalu melakukan `self.db.rollback()`.
+     - Menambahkan `.with_for_update()` pada query `select(KRSDetail)` di `_remove_course_once` untuk mencegah *stale MVCC snapshot* di MySQL InnoDB `REPEATABLE READ`.
+     - Mengganti state mutable instance `self._use_current_read_on_validate` dengan `ContextVar` `_PRELOADED_SUBMIT_COURSES` agar 100% *thread-safe*, bebas *stale snapshot*, dan menghilangkan query ulang `calon_mahasiswa`/`krs`/`krs_detail` saat `submit_krs` memanggil `validate_krs()`.
+     - Memeriksa `krs.cek_transisi(...)` sebelum pengecekan `krs.version != version` pada `approve_krs` dan `revise_krs` agar transisi ilegal selalu dilaporkan dengan `TransitionError` yang jelas.
+  3. **Penyelarasan Skema & Pesan Validasi Global** ([app/schemas/krs.py](file:///home/zainun/git/istn/sevima-mini/app/schemas/krs.py), [app/main.py](file:///home/zainun/git/istn/sevima-mini/app/main.py), [app/routers/krs.py](file:///home/zainun/git/istn/sevima-mini/app/routers/krs.py)):
+     - Mengubah `examples=[None]` pada `SubmitKRSRequest.requester_nim` (UX Swagger UI bersih) dan menyelaraskan `dosen_pa_id` ke `max_length=20` sesuai kolom `krs.dosen_pa`.
+     - Membuat pesan `validation_exception_handler` di `app/main.py` kontekstual (`"Data pendaftaran yang dikirimkan tidak valid"` khusus `/api/pmb*`, `"Data permintaan yang dikirimkan tidak valid"` untuk `/api/krs*`).
+  4. **Penambahan 3 Tes Regresi Keras** di [tests/test_krs_workflow.py](file:///home/zainun/git/istn/sevima-mini/tests/test_krs_workflow.py):
+     - `test_model_krs_melarang_mutasi_status_langsung_di_luar_transition`
+     - `test_stale_data_error_asli_dua_sesi_diterjemahkan_ke_krs_lock_error` (konflik `version_id_col` dua sesi SQLAlchemy nyata → `KRSLockError` 409)
+     - `test_approve_krs_rollback_atomik_saat_flush_setelah_update_krs_gagal` (error SQL saat `INSERT INTO krs_log` pasca-`UPDATE krs` via SQLAlchemy `before_cursor_execute` → rollback penuh)
+  5. **Hasil Eksekusi:** Seluruh suite proyek (`pytest -q`) lulus **215/215 passed** (0 failed).
+- **Keputusan Arsitektur Utama:**
+  1. **Model-Level Invariant Enforcement (`@validates("status")`):** Memindahkan penegakan larangan mutasi langsung `krs.status = ...` dari sekadar konvensi/AST ke invarian runtime pada kelas `KRS`, sehingga tidak mungkin dilanggar dari modul mana pun.
+  2. **ContextVar Preloaded Current-Read Courses:** Menghilangkan state mutable di instance `KRSManager` sekaligus mencegah stale MVCC read dan query duplikat di dalam `submit_krs()` tanpa mengubah kontrak publik `validate_krs(nim, semester)`.
+- **Commit terkait:** `e5a7a39` - `fix(krs): harden status guard, MySQL current-read locking, rollback safety, ContextVar, and audit regression tests [AI-Assisted]`
+
+### Refleksi (Observe - Plan - Act - Reflect)
+- **Observe:** Audit 12 butir menemukan celah halus di luar happy-path: `_krs_terkunci()` di luar `try` pada `add_course`/`remove_course`, bacaan `krs_detail` non-locking pada `remove_course` di MySQL `REPEATABLE READ`, state mutable instance saat `submit_krs`, belum terkuncinya mutasi `krs.status` di level model, serta belum adanya tes `StaleDataError` dua-sesi nyata dan rollback pasca-SQL-`UPDATE`.
+- **Plan:** Memperbaiki setiap celah secara presisi tanpa memecah kompatibilitas tes lama, lalu mengunci tiap perbaikan dengan tes regresi nyata (termasuk `before_cursor_execute` dan dua `Session` SQLAlchemy paralel).
+- **Act:** Memperbarui 8 file (`models/krs.py`, `services/krs_manager.py`, `schemas/krs.py`, `main.py`, `routers/krs.py`, `test_krs_manager.py`, `test_api_krs.py`, `test_krs_workflow.py`), menjalankan seluruh 215 tes pytest (100% lulus), lalu melakukan commit dan pencatatan log AI.
+- **Reflect:** Siklus audit kritis diikuti perbaikan bertarget + tes regresi nyata (bukan hanya mock dangkal) menutup celah konkurensi dan integritas yang sulit terlihat pada pengujian standar.
+
+
 
 
 

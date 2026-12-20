@@ -1,18 +1,24 @@
 import enum
-from datetime import time
+from datetime import datetime, time, timezone
 from typing import TYPE_CHECKING, List, Optional
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     Column,
+    DateTime,
     Enum as SAEnum,
     ForeignKey,
     Index,
     Integer,
     String,
     Table,
+    Text,
     Time,
     UniqueConstraint,
+    false,
+    func,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -22,11 +28,31 @@ if TYPE_CHECKING:
     from app.models.pmb import CalonMahasiswa
 
 
+def _utcnow() -> datetime:
+    """Mengembalikan timestamp UTC saat ini (timezone-aware)."""
+    return datetime.now(timezone.utc)
+
+
+class TransitionError(Exception):
+    """Dilempar ketika transisi status KRS tidak valid menurut tabel TRANSISI."""
+
+
 class KRSStatus(str, enum.Enum):
     DRAFT = "draft"
     SUBMITTED = "submitted"
     APPROVED = "approved"
     REVISION = "revision"
+
+
+# Tabel transisi state machine KRS: (status_saat_ini, aktor) -> himpunan status tujuan valid.
+# Status APPROVED adalah status akhir (tidak memiliki entri/transisi keluar).
+TRANSISI: dict[tuple[KRSStatus, str], frozenset[KRSStatus]] = {
+    (KRSStatus.DRAFT, "mahasiswa"): frozenset({KRSStatus.SUBMITTED}),
+    (KRSStatus.SUBMITTED, "dosen_pa"): frozenset(
+        {KRSStatus.APPROVED, KRSStatus.REVISION}
+    ),
+    (KRSStatus.REVISION, "mahasiswa"): frozenset({KRSStatus.SUBMITTED}),
+}
 
 
 # Tabel asosiasi M:N self-referencing untuk prasyarat mata kuliah (tanpa class ORM).
@@ -137,12 +163,45 @@ class KRS(Base):
     )
     dosen_pa: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
 
+    # Penguncian optimis (optimistic locking) via SQLAlchemy version_id_col
+    version: Mapped[int] = mapped_column(
+        Integer,
+        default=1,
+        server_default=text("1"),
+        nullable=False,
+    )
+
+    # Metadata audit & alur persetujuan KRS
+    submitted_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    approved_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    diubah_pada: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=_utcnow,
+        onupdate=_utcnow,
+        server_default=func.current_timestamp(),
+        nullable=False,
+    )
+    catatan_revisi: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
     # Relasi ke mahasiswa pemilik KRS (via calon_mahasiswa.nim)
     mahasiswa: Mapped["CalonMahasiswa"] = relationship("CalonMahasiswa")
 
     # Relasi 1:N komposisi ke KRSDetail: hapus KRS atau lepas item akan menghapus detailnya
     details: Mapped[List["KRSDetail"]] = relationship(
         "KRSDetail",
+        back_populates="krs",
+        cascade="all, delete-orphan",
+    )
+
+    # Relasi 1:N ke riwayat aksi KRSLog
+    logs: Mapped[List["KRSLog"]] = relationship(
+        "KRSLog",
         back_populates="krs",
         cascade="all, delete-orphan",
     )
@@ -155,10 +214,37 @@ class KRS(Base):
         ),
     )
 
+    __mapper_args__ = {
+        "version_id_col": version,
+    }
+
+    def cek_transisi(self, target: KRSStatus, aktor: str) -> None:
+        """Memeriksa apakah transisi dari status saat ini ke `target` diizinkan untuk `aktor`."""
+        diizinkan = TRANSISI.get((self.status, aktor), frozenset())
+        if target not in diizinkan:
+            status_awal = (
+                self.status.value
+                if isinstance(self.status, KRSStatus)
+                else str(self.status)
+            )
+            status_target = (
+                target.value if isinstance(target, KRSStatus) else str(target)
+            )
+            raise TransitionError(
+                f"Transisi tidak diizinkan: {status_awal} -> {status_target} "
+                f"untuk aktor '{aktor}'."
+            )
+
+    def transition(self, target: KRSStatus, aktor: str) -> None:
+        """Menjalankan transisi status KRS secara terkontrol (satu-satunya pengubah `status`)."""
+        self.cek_transisi(target, aktor)
+        self.status = target
+
     def __repr__(self) -> str:
         return (
             f"<KRS(id={self.id}, nim='{self.nim}', "
-            f"semester='{self.semester}', status='{self.status}')>"
+            f"semester='{self.semester}', status='{self.status}', "
+            f"version={self.version})>"
         )
 
 
@@ -217,3 +303,67 @@ class SkalaNilai(Base):
 
     def __repr__(self) -> str:
         return f"<SkalaNilai(huruf='{self.huruf}', bobot={self.bobot})>"
+
+
+class KRSLog(Base):
+    __tablename__ = "krs_log"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    krs_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("krs.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    aksi: Mapped[str] = mapped_column(String(30), nullable=False)
+    oleh: Mapped[str] = mapped_column(String(50), nullable=False)
+    catatan: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=_utcnow,
+        server_default=func.current_timestamp(),
+        nullable=False,
+    )
+
+    # Relasi ORM kembali ke KRS
+    krs: Mapped["KRS"] = relationship("KRS", back_populates="logs")
+
+    def __repr__(self) -> str:
+        return (
+            f"<KRSLog(id={self.id}, krs_id={self.krs_id}, "
+            f"aksi='{self.aksi}', oleh='{self.oleh}')>"
+        )
+
+
+class Notifikasi(Base):
+    __tablename__ = "notifikasi"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    nim: Mapped[str] = mapped_column(
+        String(20),
+        ForeignKey("calon_mahasiswa.nim", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    pesan: Mapped[str] = mapped_column(Text, nullable=False)
+    dibaca: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        server_default=false(),
+        nullable=False,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=_utcnow,
+        server_default=func.current_timestamp(),
+        nullable=False,
+    )
+
+    # Relasi ke mahasiswa penerima notifikasi
+    mahasiswa: Mapped["CalonMahasiswa"] = relationship("CalonMahasiswa")
+
+    def __repr__(self) -> str:
+        return (
+            f"<Notifikasi(id={self.id}, nim='{self.nim}', "
+            f"dibaca={self.dibaca})>"
+        )

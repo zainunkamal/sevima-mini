@@ -1630,6 +1630,47 @@
 - **Act:** Menambahkan strategi `_JADWAL_STRATEGY`, `_slot_waktu()`, dan `test_conflict_validator_mk_diterima_bebas_bentrok_dan_penolakan_beralasan` di `tests/test_krs_properties.py`, menjalankan pytest dengan `--hypothesis-show-statistics`, lalu melakukan commit dan mencatatnya di log AI.
 - **Reflect:** Memverifikasi validator lewat *independent oracle* berbasis himpunan menit memberikan jaminan kebenaran matematis yang jauh lebih kuat dibandingkan sekadar beberapa *example-based test* statis.
 
+---
+
+### Prompt #8 (versi: V8 - Unit Test State Machine KRS Menyeluruh 32 Kombinasi & Aktor Asing Tanpa Database)
+- **Tanggal / alat AI:** 20 Desember 2026 / Antigravity (Gemini)
+- **Tujuan:** Membuat unit test murni tanpa database di `tests/test_krs_state_machine.py` memakai `itertools.product` untuk menguji seluruh 32 kombinasi `(asal, aktor, tujuan)` (4 sah ditulis manual tanpa impor `TRANSISI` + 28 ilegal) serta aktor tak dikenal (`"admin"`, `"tamu"`, `""`).
+- **Prompt:**
+  ```text
+  Konteks:
+  State machine KRS di `app/models/krs.py` (`KRSStatus`, `KRS.cek_transisi`, `KRS.transition`, `TransitionError`).
+
+  Tugas:
+  Buat file `tests/test_krs_state_machine.py` (unit test murni tanpa database):
+  1. Gunakan `itertools.product(list(KRSStatus), ["mahasiswa", "dosen_pa"], list(KRSStatus))` untuk menghasilkan seluruh 4 x 4 x 2 = 32 kombinasi `(asal, aktor, tujuan)`.
+  2. Tulis MANUAL 4 transisi yang sah langsung dari spesifikasi dokumen tugas (DILARANG mengimpor `TRANSISI` dari `app/models/krs.py` agar tes tidak sirkular):
+     - (DRAFT, "mahasiswa", SUBMITTED)
+     - (SUBMITTED, "dosen_pa", APPROVED)
+     - (SUBMITTED, "dosen_pa", REVISION)
+     - (REVISION, "mahasiswa", SUBMITTED)
+  3. Dengan `@pytest.mark.parametrize`:
+     - Uji 4 transisi sah -> status berubah sesuai target.
+     - Uji seluruh 28 kombinasi transisi ilegal -> wajib melempar `TransitionError` dengan pesan yang menyebut status asal & tujuan, DAN `krs.status` TIDAK berubah.
+  4. Uji juga bahwa aktor tak dikenal (mis. `"admin"` atau `"tamu"`) selalu ditolak `TransitionError`.
+  ```
+- **Output ringkas:**
+  1. Berkas baru [tests/test_krs_state_machine.py](file:///home/zainun/git/istn/sevima-mini/tests/test_krs_state_machine.py) tanpa database dan tanpa mengimpor `TRANSISI` dari `app/models/krs.py`:
+     - `test_jumlah_kombinasi_state_machine_lengkap` (1 tes: memverifikasi `32 = 4 sah + 28 ilegal`).
+     - `test_transisi_sah_mengubah_status_sesuai_target` (4 tes: `cek_transisi()` bebas mutasi, `transition()` mengubah `krs.status` sesuai target).
+     - `test_transisi_ilegal_raise_transition_error_dan_status_tidak_berubah` (28 tes: `TransitionError` dengan `status_code=409`, pesan menyebut `asal` & `tujuan`, dan `krs.status` tetap `asal`).
+     - `test_aktor_tak_dikenal_selalu_ditolak_transition_error` (48 tes: aktor `"admin"`, `"tamu"`, `""` pada seluruh 16 pasangan `(asal, tujuan)` ditolak `TransitionError` tanpa mutasi).
+  2. **Hasil Eksekusi:** `pytest -v tests/test_krs_state_machine.py` lulus **81 passed in 1.00s**.
+- **Keputusan Arsitektur Utama:**
+  1. **Non-Circular Exhaustive Matrix Testing:** Menuliskan 4 transisi sah secara manual dari spesifikasi dan mengevaluasi seluruh produk Kartesius 32 kombinasi (+ 48 kombinasi aktor asing) menjamin jika ada salah ketik pada `TRANSISI` di produksi, tes akan langsung gagal tanpa menyalin bug yang sama.
+- **Commit terkait:** `41bdac9` - `test(krs): add exhaustive 32-combination state machine unit tests without DB [AI-Assisted]`
+
+### Refleksi (Observe - Plan - Act - Reflect)
+- **Observe:** Mengimpor dictionary `TRANSISI` ke dalam file tes akan membuat tes hanya memverifikasi kode terhadap dirinya sendiri (*circular test*).
+- **Plan:** Mendefinisikan `TRANSISI_SAH` secara manual dari spesifikasi dan memanfaatkan `itertools.product` + `@pytest.mark.parametrize` dengan ID tes deskriptif (`asal--aktor-->tujuan`) untuk menutup 100% ruang transisi plus aktor tak dikenal.
+- **Act:** Membuat `tests/test_krs_state_machine.py`, memverifikasi 81/81 unit test lulus dalam 1 detik, lalu membuat commit dan mencatatnya di log AI.
+- **Reflect:** Pengujian matriks exhaustif pada objek domain murni di memori memberi cakupan 100% atas state machine dalam 1 detik tanpa biaya setup basis data.
+
+
 
 
 

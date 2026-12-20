@@ -62,9 +62,56 @@ Keputusan arsitektur lengkap terdokumentasi di **[documents/ADR-005.pdf](file://
    - **Temuan sebelum perbaikan *current read*:** 4 dari 5 ronde mengalami *write skew* menjadi 27 SKS akibat *stale MVCC snapshot* pada `REPEATABLE READ`.
    - **Hasil sesudah perbaikan (`krs_detail FOR UPDATE`):** **10/10 ronde paralel lolos** — setiap ronde menghasilkan tepat 1 HTTP `201 Created` dan 1 HTTP `400 Bad Request` (`"Total SKS 27 melebihi batas 24"`), dengan total SKS akhir di database selalu tepat **24 SKS**.
 
-### Daftar Bukti Visual Minggu 5 (Siap Diisi Screenshot)
-- `bukti_alembic_upgrade_krs.png` — `alembic upgrade head` & `alembic current` (`20261220_0004 (head)`)
-- `bukti_explain_sebelum_indeks.png` & `bukti_explain_sesudah_indeks.png` — perbandingan `EXPLAIN` MySQL (`ALL` vs `range`/`eq_ref` + `Using index`)
-- `bukti_pytest_krs.png` — hasil `pytest -v` (46 passed KRS / 114 passed total)
-- `bukti_swagger_krs_add_201.png`, `bukti_swagger_krs_error_400.png`, `bukti_swagger_krs_status_409.png`, `bukti_swagger_krs_validate_200.png` — dokumentasi Swagger UI `/api/krs`
-- `bukti_uji_konkurensi_krs_mysql.png` — output terminal `python3 scripts/test_concurrent_krs.py --rounds 5` pada MySQL multi-worker
+---
+
+## 5. Bukti Visual Implementasi & Verifikasi Minggu 5
+
+### A. Migrasi Alembic & Seeding Data Awal KRS
+1. **Migrasi Naik Tabel KRS (`alembic upgrade head` → `20261220_0003`):**
+   ![Bukti Alembic Upgrade KRS](bukti_alembic_upgrade_krs.png)
+
+2. **Seeding Data Awal PMB, Skala Nilai, Mata Kuliah & Prasyarat (`python3 app/seed.py`):**
+   ![Bukti Seed Data KRS](bukti_seed_data_krs.png)
+
+### B. Pengujian Otomatis (`pytest`)
+1. **Suite Validator Chain of Responsibility (`tests/test_krs_validators.py` — 19 passed):**
+   ![Bukti Pytest KRS Validators](bukti_pytest_krs_validators.png)
+
+2. **Suite Gabungan Validator + `KRSManager` (`35 passed in 2.11s`):**
+   ![Bukti Pytest KRS Manager](bukti_pytest_krs_manager.png)
+
+### C. Pengujian Interaktif Swagger UI (`/api/krs`)
+1. **Tambah MK Valid (`POST /api/krs/courses`, `IF101` — `HTTP 201 Created`):**
+   ![Bukti Tambah MK 201](bukti_swagger_krs_add_201.png)
+
+2. **Penolakan MK Duplikat (`IF101` — `HTTP 400 Bad Request`):**
+   ![Bukti MK Duplikat 400](bukti_swagger_krs_duplikat_400.png)
+
+3. **Penolakan Prasyarat Belum Lulus (`IF201` butuh `Algoritma` — `HTTP 400 Bad Request`):**
+   ![Bukti Prasyarat 400](bukti_swagger_krs_prasyarat_400.png)
+
+4. **Penolakan Jadwal Bentrok Senin Pagi (`IF102` vs `IF101` — `HTTP 400 Bad Request`):**
+   ![Bukti Jadwal Bentrok 400](bukti_swagger_krs_bentrok_400.png)
+
+5. **Jadwal Bersambung Persis Diterima (`IF103` `10:30–12:10` pasca `IF101` `08:00–10:30` — `HTTP 201 Created`):**
+   ![Bukti Jadwal Bersambung 201](bukti_swagger_krs_bersambung_201.png)
+
+6. **Penolakan Batas SKS (`Total SKS 25 melebihi batas 24` — `HTTP 400 Bad Request`):**
+   ![Bukti Batas SKS 400](bukti_swagger_krs_batas_sks_400.png)
+
+7. **Penolakan Mata Kuliah Tidak Ditemukan (`IF999` — `HTTP 404 Not Found`):**
+   ![Bukti MK Tidak Ditemukan 404](bukti_swagger_krs_not_found_404.png)
+
+8. **Lihat Isi KRS & Total SKS (`GET /api/krs/2026TIF0002/20251` — `HTTP 200 OK`, `total_sks: 22`):**
+   ![Bukti GET KRS 200](bukti_swagger_krs_get_200.png)
+
+9. **Validasi Menyeluruh Pra-Submit (`GET /api/krs/.../validate` — `HTTP 200 OK`, `valid: true`):**
+   ![Bukti Validate KRS 200](bukti_swagger_krs_validate_200.png)
+
+10. **Hapus Mata Kuliah dari KRS (`DELETE /api/krs/.../courses/IF101` — `HTTP 204 No Content`):**
+    ![Bukti Delete MK 204](bukti_swagger_krs_delete_204.png)
+
+### D. Bukti Uji Konkurensi Multi-Worker MySQL (`scripts/test_concurrent_krs.py`)
+5 ronde paralel (`threading.Barrier(2)`, 21 SKS + 3 SKS vs + 3 SKS): setiap ronde tepat 1 `HTTP 201` & 1 `HTTP 400 ("Total SKS 27 melebihi batas 24")`, total SKS akhir di DB selalu tepat **24 SKS**:
+
+![Bukti Uji Konkurensi KRS MySQL](bukti_uji_konkurensi_krs_mysql.png)

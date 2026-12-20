@@ -1169,6 +1169,49 @@
 - **Act:** Mengimplementasikan `app/services/krs_manager.py`, menambahkan `prasyarat_belum_lulus_batch()` di `krs_queries.py`, memperluas `KRSContext` dengan cache opsional, menulis 15 unit test di `tests/test_krs_manager.py` (termasuk verifikasi jumlah query = 4 dan AST bebas FastAPI), dan memastikan 34/34 tes pytest lulus.
 - **Reflect:** Pengujian langsung terhadap jumlah query SQL (`before_cursor_execute`) dan simulasi *race condition* `IntegrityError` memastikan jaminan konkurensi serta performa bebas N+1 benar-benar terbukti secara empiris.
 
+---
+
+### Prompt #6 (versi: V6 - Skema Pydantic v2, Router Tipis FastAPI `/api/krs`, Registrasi `main.py` & Perluasan Dummy Seed)
+- **Tanggal / alat AI:** 20 Desember 2026 / Antigravity (Gemini)
+- **Tujuan:** Membuat skema Pydantic v2 di [app/schemas/krs.py](file:///home/zainun/git/istn/sevima-mini/app/schemas/krs.py), router tipis FastAPI di [app/routers/krs.py](file:///home/zainun/git/istn/sevima-mini/app/routers/krs.py) (prefix `/api/krs`, tag `"Kartu Rencana Studi (KRS)"`, penerjemahan domain exception `KRSManager` ke HTTP 404/409/400 tanpa business logic di router), mendaftarkannya di [app/main.py](file:///home/zainun/git/istn/sevima-mini/app/main.py), serta memperluas data dummy mata kuliah di [app/seed.py](file:///home/zainun/git/istn/sevima-mini/app/seed.py) untuk mendukung uji coba jadwal bentrok, jadwal bersambung, dan batas > 24 SKS.
+- **Prompt:**
+  ```text
+  Konteks:
+  Melanjutkan proyek SEVIMA Mini. Router PMB ada di `app/routers/pmb.py` (prefix `/api/pmb`), dan registered di `app/main.py`. Service `KRSManager` ada di `app/services/krs_manager.py` (tanpa pengetahuan HTTP).
+
+  Tugas:
+  1. Buat schema Pydantic v2 di `app/schemas/krs.py` untuk request/response:
+     - `AddCourseRequest` (`nim`, `semester` format 5 karakter, `kode_mk`)
+     - `KRSDetailOut`, `KRSOut`, dan `KRSValidationReportOut` (daftar error untuk `validate_krs`).
+  2. Buat router tipis di `app/routers/krs.py` dengan prefix `/api/krs` dan tag `"Kartu Rencana Studi (KRS)"`:
+     - `POST /api/krs/courses` -> memanggil `KRSManager.add_course(...)`
+     - `DELETE /api/krs/{nim}/{semester}/courses/{kode_mk}` -> memanggil `KRSManager.remove_course(...)`
+     - `GET /api/krs/{nim}/{semester}/validate` -> memanggil `KRSManager.validate_krs(...)`
+     - `GET /api/krs/{nim}/{semester}` -> melihat isi KRS beserta total SKS.
+  3. Router HANYA menerjemahkan exception dari `KRSManager` (`CourseNotFoundError`/`KRSNotFoundError` -> 404, `KRSStatusError` -> 409, `KRSValidationError` -> 400) ke `HTTPException`. Tidak ada business logic di router.
+  4. Daftarkan router KRS di `app/main.py`.
+  ```
+- **Output ringkas:**
+  1. Skema Pydantic v2 pada [app/schemas/krs.py](file:///home/zainun/git/istn/sevima-mini/app/schemas/krs.py) dan ekspor pada [app/schemas/__init__.py](file:///home/zainun/git/istn/sevima-mini/app/schemas/__init__.py):
+     - `AddCourseRequest` dengan validasi panjang & pola semester 5 karakter (`YYYY1`/`YYYY2`) serta pembersihan whitespace.
+     - `MataKuliahOut`, `KRSDetailOut`, `KRSOut` (dengan `@computed_field total_sks`), `KRSValidationIssueOut`, dan `KRSValidationReportOut`.
+  2. Penambahan metode eager-loading `KRSManager.get_krs(nim, semester)` di [app/services/krs_manager.py](file:///home/zainun/git/istn/sevima-mini/app/services/krs_manager.py) (`selectinload(KRS.details).joinedload(KRSDetail.mata_kuliah)`) agar `GET /api/krs/{nim}/{semester}` tetap bebas business logic di router dan bebas N+1.
+  3. Router tipis FastAPI pada [app/routers/krs.py](file:///home/zainun/git/istn/sevima-mini/app/routers/krs.py) (diekspor di [app/routers/__init__.py](file:///home/zainun/git/istn/sevima-mini/app/routers/__init__.py)) dengan helper `_handle_krs_error()` yang memetakan `CourseNotFoundError`/`KRSNotFoundError` → 404, `KRSStatusError` → 409, dan `KRSValidationError` → 400.
+  4. Registrasi `app.include_router(krs_router)` di [app/main.py](file:///home/zainun/git/istn/sevima-mini/app/main.py) serta pembatasan override pesan `string_pattern_mismatch` khusus untuk field `phone`.
+  5. Perluasan data dummy mata kuliah di [app/seed.py](file:///home/zainun/git/istn/sevima-mini/app/seed.py) (`IF102` uji bentrok jadwal, `IF103` uji jadwal bersambung, serta `IF104`–`IF108` & `KU101` untuk total pool 30 SKS non-bentrok guna uji batas > 24 SKS) dan penyelarasan mock SQLAlchemy 2.0 di [tests/test_coverage_edge_cases.py](file:///home/zainun/git/istn/sevima-mini/tests/test_coverage_edge_cases.py).
+  6. Verifikasi: seluruh 4 endpoint live FastAPI + pemetaan 400/404/409 + skema OpenAPI terverifikasi via `TestClient`, dan 74/74 tes pytest lintas PMB & KRS lulus.
+- **Keputusan Arsitektur Utama:**
+  1. **Strict Thin Controller Pattern:** Router hanya memanggil satu metode `KRSManager` per endpoint dan menerjemahkan domain exception lewat `_handle_krs_error()`, menjaga pemisahan penuh antara transport HTTP dan aturan bisnis KRS.
+  2. **Computed Field `total_sks` + Eager Loading:** Menghitung `total_sks` via Pydantic v2 `@computed_field` di `KRSOut` atas relasi `details.mata_kuliah` yang sudah dimuat secara eager oleh `KRSManager.get_krs()`, mencegah N+1 query saat serialisasi respons JSON.
+- **Commit terkait:** `7c5ca9c` - `feat(krs): add Pydantic v2 schemas, thin FastAPI router, and register /api/krs endpoints [AI-Assisted]`
+
+### Refleksi (Observe - Plan - Act - Reflect)
+- **Observe:** Integrasi router KRS ke `app/main.py` menyingkap dua hal penting: handler `RequestValidationError` lama sebelumnya menimpa semua `string_pattern_mismatch` sebagai error nomor HP, dan pengujian menyeluruh menangkap tes mock lama `test_seed_data_initial_insert_and_exception` yang masih memakai `db.query` gaya SQLAlchemy 1.x.
+- **Plan:** Membangun skema Pydantic v2 dan router tipis `/api/krs` dengan pemetaan exception terpusat, menambahkan `get_krs()` eager di `KRSManager`, membatasi handler pattern error khusus `phone`, memperluas dummy seed > 24 SKS, dan menyelaraskan tes mock seed ke SQLAlchemy 2.0.
+- **Act:** Membuat `app/schemas/krs.py` dan `app/routers/krs.py`, mendaftarkan router di `app/main.py`, memperbarui `app/seed.py` dan `tests/test_coverage_edge_cases.py`, memverifikasi keempat endpoint lewat `TestClient` serta seluruh suite `pytest`, lalu melakukan commit dan pencatatan log AI.
+- **Reflect:** Menjalankan suite pengujian lintas modul (`PMB + KRS`) sebelum commit sangat bernilai untuk menangkap regresi tak terduga seperti perbedaan mock API SQLAlchemy 1.x vs 2.0 dan benturan handler validasi global.
+
+
 
 
 

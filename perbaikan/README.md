@@ -10,6 +10,7 @@ Dokumen ini mencatat bukti visual dan perbandingan evolusi class diagram UML sis
 - [minggu-02/](file:///home/zainun/git/istn/sevima-mini/perbaikan/minggu-02): Berisi artefak visual Use Case Diagram SEVIMA Mini (Versi 1) dan perbaikan berikutnya.
 - [minggu-03/](file:///home/zainun/git/istn/sevima-mini/perbaikan/minggu-03): Berisi dokumentasi dan artefak implementasi basis data modul PMB (SQLAlchemy 2.0 & migrasi Alembic).
 - [minggu-04/](file:///home/zainun/git/istn/sevima-mini/perbaikan/minggu-04): Berisi dokumentasi generator penomoran NIM multi-worker, model `NimCounter`, migrasi Alembic, serta manajemen konkurensi row-lock database.
+- [minggu-05/](file:///home/zainun/git/istn/sevima-mini/perbaikan/minggu-05): Berisi dokumentasi implementasi modul KRS (model SQLAlchemy 2.0, migrasi `20261220_0003` & `20261220_0004`, query `NOT EXISTS`, *Chain of Responsibility* validator, `KRSManager` + MySQL InnoDB current read, router tipis `/api/krs`, serta uji konkurensi 24 SKS).
 
 ---
 
@@ -140,6 +141,7 @@ Pada iterasi ini, seluruh diagram diselaraskan secara komprehensif berdasarkan t
 - Sequence Diagram Validasi KRS (Versi 2): [krs-sequence-diagram.mmd](file:///home/zainun/git/istn/sevima-mini/diagram/krs-sequence-diagram.mmd) & [krs-sequence-diagram.md](file:///home/zainun/git/istn/sevima-mini/diagram/krs-sequence-diagram.md)
 - Use Case Diagram (Versi 2): [use-case-diagram.puml](file:///home/zainun/git/istn/sevima-mini/diagram/use-case-diagram.puml) & [use-case-diagram.md](file:///home/zainun/git/istn/sevima-mini/diagram/use-case-diagram.md)
 - Kode Mermaid Class Diagram Versi 7: [class-diagram.mmd](file:///home/zainun/git/istn/sevima-mini/diagram/class-diagram.mmd) & [class-diagram.md](file:///home/zainun/git/istn/sevima-mini/diagram/class-diagram.md)
-- Dokumen Keputusan Arsitektur: [ADR-001.pdf](file:///home/zainun/git/istn/sevima-mini/documents/ADR-001.pdf), [ADR-002.pdf](file:///home/zainun/git/istn/sevima-mini/documents/ADR-002.pdf), [ADR-003.pdf](file:///home/zainun/git/istn/sevima-mini/documents/ADR-003.pdf), dan [ADR-004.pdf](file:///home/zainun/git/istn/sevima-mini/documents/ADR-004.pdf)
+- Dokumen Keputusan Arsitektur: [ADR-001.pdf](file:///home/zainun/git/istn/sevima-mini/documents/ADR-001.pdf), [ADR-002.pdf](file:///home/zainun/git/istn/sevima-mini/documents/ADR-002.pdf), [ADR-003.pdf](file:///home/zainun/git/istn/sevima-mini/documents/ADR-003.pdf), [ADR-004.pdf](file:///home/zainun/git/istn/sevima-mini/documents/ADR-004.pdf), dan [ADR-005.pdf](file:///home/zainun/git/istn/sevima-mini/documents/ADR-005.pdf)
 - Dokumentasi Perbaikan Minggu 4 (NIM Generator & Concurrency): [perbaikan/minggu-04/README.md](file:///home/zainun/git/istn/sevima-mini/perbaikan/minggu-04/README.md)
+- Dokumentasi Perbaikan Minggu 5 (Modul KRS, Chain of Responsibility & Konkurensi 24 SKS): [perbaikan/minggu-05/README.md](file:///home/zainun/git/istn/sevima-mini/perbaikan/minggu-05/README.md)
 - Catatan Transparansi AI: [ai-usage-log.md](file:///home/zainun/git/istn/sevima-mini/logs/ai-usage-log.md)

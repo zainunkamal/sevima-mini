@@ -7,13 +7,13 @@ secara fail-fast (berhenti pada kegagalan pertama) serta bebas N+1 query.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
-from typing import Optional
+from dataclasses import dataclass, field
+from typing import Any, Optional
 
 from sqlalchemy.orm import Session
 
 from app.models.krs import MataKuliah
-from app.services.krs_queries import prasyarat_belum_lulus
+from app.services.krs_queries import prasyarat_belum_lulus, prasyarat_belum_lulus_batch
 
 # Konstanta tunggal batas maksimal SKS per semester.
 MAX_SKS: int = 24
@@ -46,12 +46,16 @@ class KRSContext:
     new_course: MataKuliah
     db: Session
     # Opsional: cache hasil batch prasyarat belum lulus ({kode_mk: [nama_prasyarat]})
-    # agar mode collect-all (validate_krs) tetap bebas N+1 query.
+    # atau data batch milik validator kustom agar mode collect-all bebas N+1.
     unmet_prerequisites_cache: Optional[dict[str, list[str]]] = None
+    batch_data: dict[type[Validator], Any] = field(default_factory=dict)
 
 
 class Validator(ABC):
     """Base handler Chain of Responsibility (Template Method untuk alur fail-fast)."""
+
+    # True jika aturan bersifat agregat tingkat KRS (dievaluasi sekali di validate_krs)
+    is_krs_level: bool = False
 
     def __init__(self) -> None:
         self._next: Optional[Validator] = None
@@ -67,6 +71,25 @@ class Validator(ABC):
         if not result.ok or self._next is None:
             return result
         return self._next.validate(ctx)
+
+    def check_single(self, ctx: KRSContext) -> ValidationResult:
+        """Antarmuka publik untuk menjalankan pemeriksaan satu validator tanpa meneruskan rantai."""
+        return self._check(ctx)
+
+    def check_all(self, ctx: KRSContext) -> list[ValidationResult]:
+        """Mengembalikan seluruh kegagalan validator ini pada mode collect-all."""
+        result = self._check(ctx)
+        return [] if result.ok else [result]
+
+    def prepare_batch(
+        self,
+        db: Session,
+        nim: str,
+        semester: str,
+        courses: list[MataKuliah],
+    ) -> Any:
+        """Hook opsional untuk preload data batch (bebas N+1) sebelum mode collect-all."""
+        return None
 
     @abstractmethod
     def _check(self, ctx: KRSContext) -> ValidationResult:
@@ -90,6 +113,8 @@ class DuplicateValidator(Validator):
 class SKSValidator(Validator):
     """Memastikan total SKS tidak melampaui batas MAX_SKS (tepat MAX_SKS masih valid)."""
 
+    is_krs_level: bool = True
+
     def __init__(self, max_sks: int = MAX_SKS) -> None:
         super().__init__()
         self._max_sks = max_sks
@@ -107,8 +132,25 @@ class SKSValidator(Validator):
 class PrerequisiteValidator(Validator):
     """Memastikan seluruh prasyarat mata kuliah baru telah lulus sebelum semester berjalan."""
 
+    def prepare_batch(
+        self,
+        db: Session,
+        nim: str,
+        semester: str,
+        courses: list[MataKuliah],
+    ) -> dict[str, list[str]]:
+        return prasyarat_belum_lulus_batch(
+            db=db,
+            nim=nim,
+            semester_aktif=semester,
+            kode_mk_list=[mk.kode_mk for mk in courses],
+        )
+
     def _check(self, ctx: KRSContext) -> ValidationResult:
-        if ctx.unmet_prerequisites_cache is not None:
+        batch_cache = ctx.batch_data.get(type(self))
+        if batch_cache is not None:
+            belum_lulus = batch_cache.get(ctx.new_course.kode_mk, [])
+        elif ctx.unmet_prerequisites_cache is not None:
             belum_lulus = ctx.unmet_prerequisites_cache.get(ctx.new_course.kode_mk, [])
         else:
             belum_lulus = prasyarat_belum_lulus(
@@ -134,34 +176,67 @@ class ConflictValidator(Validator):
     Jadwal yang bersambung persis (mis. selesai 11:30 dan mulai 11:30) TIDAK bentrok.
     """
 
+    @staticmethod
+    def _is_overlapping(mk_a: MataKuliah, mk_b: MataKuliah) -> bool:
+        return (
+            mk_a.hari == mk_b.hari
+            and mk_a.jam_mulai < mk_b.jam_selesai
+            and mk_b.jam_mulai < mk_a.jam_selesai
+        )
+
+    @staticmethod
+    def _format_conflict(new_mk: MataKuliah, existing_mk: MataKuliah) -> ValidationResult:
+        nama_hari = NAMA_HARI.get(new_mk.hari, f"Hari {new_mk.hari}")
+        return ValidationResult(
+            ok=False,
+            message=(
+                f"Jadwal bentrok pada hari {nama_hari}: "
+                f"{new_mk.nama} ({new_mk.jam_mulai:%H:%M}-{new_mk.jam_selesai:%H:%M}) "
+                f"bertabrakan dengan {existing_mk.nama} "
+                f"({existing_mk.jam_mulai:%H:%M}-{existing_mk.jam_selesai:%H:%M})"
+            ),
+        )
+
     def _check(self, ctx: KRSContext) -> ValidationResult:
         new_mk = ctx.new_course
         for mk in ctx.existing:
-            if (
-                mk.hari == new_mk.hari
-                and mk.jam_mulai < new_mk.jam_selesai
-                and new_mk.jam_mulai < mk.jam_selesai
-            ):
-                nama_hari = NAMA_HARI.get(new_mk.hari, f"Hari {new_mk.hari}")
-                return ValidationResult(
-                    ok=False,
-                    message=(
-                        f"Jadwal bentrok pada hari {nama_hari}: "
-                        f"{new_mk.nama} ({new_mk.jam_mulai:%H:%M}-{new_mk.jam_selesai:%H:%M}) "
-                        f"bertabrakan dengan {mk.nama} ({mk.jam_mulai:%H:%M}-{mk.jam_selesai:%H:%M})"
-                    ),
-                )
+            if self._is_overlapping(mk, new_mk):
+                return self._format_conflict(new_mk, mk)
         return ValidationResult(ok=True)
+
+    def check_all(self, ctx: KRSContext) -> list[ValidationResult]:
+        """Mengumpulkan SELURUH bentrok jadwal (tidak berhenti pada tabrakan pertama)."""
+        new_mk = ctx.new_course
+        return [
+            self._format_conflict(new_mk, mk)
+            for mk in ctx.existing
+            if self._is_overlapping(mk, new_mk)
+        ]
 
 
 def build_chain(validators: list[Validator]) -> Validator:
-    """Merangkai daftar validator secara berurutan dan mengembalikan validator pertama."""
+    """Merangkai daftar validator secara berurutan dan mengembalikan validator pertama.
+
+    Menolak daftar kosong atau instance duplikat (pencegah siklus) dan mereset
+    ``_next`` pada validator terakhir agar aman jika instance dipakai ulang.
+    """
     if not validators:
         raise ValueError("Daftar validator tidak boleh kosong")
+
+    seen_ids: set[int] = set()
+    for v in validators:
+        obj_id = id(v)
+        if obj_id in seen_ids:
+            raise ValueError(
+                "Daftar validator mengandung instance duplikat yang dapat membentuk siklus"
+            )
+        seen_ids.add(obj_id)
 
     current = validators[0]
     for nxt in validators[1:]:
         current = current.set_next(nxt)
+    # Pastikan ujung rantai selalu bersih dari tautan rantai sebelumnya
+    validators[-1]._next = None
     return validators[0]
 
 

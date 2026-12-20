@@ -7,11 +7,12 @@ kompatibel untuk SQLite (development) maupun MySQL 8.0+ (produksi).
 from sqlalchemy import and_, exists, select, text
 from sqlalchemy.orm import Session
 
-from app.models.krs import KRS, KRSDetail, MataKuliah, SkalaNilai, prerequisite
+from app.models.krs import KRS, KRSDetail, KRSStatus, MataKuliah, SkalaNilai, prerequisite
 
 # Padanan raw SQL untuk prasyarat_belum_lulus() (kompatibel MySQL & SQLite).
 # Catatan penting:
 # - Perbandingan kelulusan wajib melalui skala_nilai.bobot >= 2 (bukan string nilai >= 'C').
+# - Hanya riwayat KRS yang sudah disetujui (k.status = 'approved') yang diakui lulus.
 # - Baris krs_detail dengan nilai IS NULL otomatis tidak memenuhi syarat (dipertegas dengan
 #   kd.nilai IS NOT NULL dan INNER JOIN ke skala_nilai).
 # - Semester dibandingkan dengan '< :semester_aktif' (format 5 char YYYY[1|2], mis. '20251').
@@ -30,6 +31,7 @@ WHERE p.kode_mk = :kode_mk
           ON sn.huruf = kd.nilai
       WHERE k.nim = :nim
         AND k.semester < :semester_aktif
+        AND k.status = 'approved'
         AND kd.kode_mk = p.kode_prasyarat
         AND kd.nilai IS NOT NULL
         AND sn.bobot >= 2
@@ -64,6 +66,7 @@ def prasyarat_belum_lulus(
             and_(
                 KRS.nim == nim,
                 KRS.semester < semester_aktif,
+                KRS.status == KRSStatus.APPROVED,
                 KRSDetail.kode_mk == prerequisite.c.kode_prasyarat,
                 KRSDetail.nilai.is_not(None),
                 SkalaNilai.bobot >= 2,
@@ -129,6 +132,7 @@ def prasyarat_belum_lulus_batch(
             and_(
                 KRS.nim == nim,
                 KRS.semester < semester_aktif,
+                KRS.status == KRSStatus.APPROVED,
                 KRSDetail.kode_mk == prerequisite.c.kode_prasyarat,
                 KRSDetail.nilai.is_not(None),
                 SkalaNilai.bobot >= 2,

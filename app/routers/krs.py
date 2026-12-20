@@ -5,9 +5,9 @@ dan menerjemahkan domain exception menjadi HTTPException (404/409/400).
 Tidak ada business logic di dalam router.
 """
 
-from typing import NoReturn
+from typing import Annotated, NoReturn
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Path, Response, status
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -27,6 +27,24 @@ from app.services.krs_manager import (
 )
 
 router = APIRouter(prefix="/api/krs", tags=["Kartu Rencana Studi (KRS)"])
+
+NimPath = Annotated[
+    str,
+    Path(min_length=1, max_length=20, description="Nomor Induk Mahasiswa (NIM)"),
+]
+SemesterPath = Annotated[
+    str,
+    Path(
+        min_length=5,
+        max_length=5,
+        pattern=r"^\d{4}[12]$",
+        description="Kode semester 5 karakter (YYYY1=Ganjil, YYYY2=Genap, mis. '20251')",
+    ),
+]
+KodeMKPath = Annotated[
+    str,
+    Path(min_length=1, max_length=10, description="Kode mata kuliah (mis. 'IF101')"),
+]
 
 
 def _handle_krs_error(exc: KRSError) -> NoReturn:
@@ -140,9 +158,9 @@ def add_course(
     },
 )
 def remove_course(
-    nim: str,
-    semester: str,
-    kode_mk: str,
+    nim: NimPath,
+    semester: SemesterPath,
+    kode_mk: KodeMKPath,
     db: Session = Depends(get_db),
 ) -> Response:
     """Mendelegasikan penghapusan mata kuliah ke KRSManager.remove_course()."""
@@ -176,8 +194,8 @@ def remove_course(
     },
 )
 def validate_krs(
-    nim: str,
-    semester: str,
+    nim: NimPath,
+    semester: SemesterPath,
     db: Session = Depends(get_db),
 ) -> KRSValidationReportOut:
     """Mendelegasikan validasi menyeluruh ke KRSManager.validate_krs()."""
@@ -214,8 +232,8 @@ def validate_krs(
     },
 )
 def get_krs(
-    nim: str,
-    semester: str,
+    nim: NimPath,
+    semester: SemesterPath,
     db: Session = Depends(get_db),
 ) -> KRSOut:
     """Mendelegasikan pengambilan isi KRS ke KRSManager.get_krs()."""

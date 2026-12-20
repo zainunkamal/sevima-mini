@@ -7,6 +7,7 @@ from sqlalchemy import (
     Column,
     Enum as SAEnum,
     ForeignKey,
+    Index,
     Integer,
     String,
     Table,
@@ -111,12 +112,13 @@ class KRS(Base):
     __tablename__ = "krs"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    # Merujuk ke kolom UNIQUE calon_mahasiswa.nim (valid di SQLite & MySQL InnoDB)
+    # Merujuk ke kolom UNIQUE calon_mahasiswa.nim (valid di SQLite & MySQL InnoDB).
+    # Tidak perlu index=True terpisah karena uq_krs_nim_semester (nim, semester)
+    # sudah mencakup prefix paling kiri (nim).
     nim: Mapped[str] = mapped_column(
         String(20),
         ForeignKey("calon_mahasiswa.nim", ondelete="RESTRICT"),
         nullable=False,
-        index=True,
     )
     # Format semester 5 karakter (misal: '20251' = Ganjil 2025, '20252' = Genap 2025)
     semester: Mapped[str] = mapped_column(String(5), nullable=False)
@@ -164,11 +166,12 @@ class KRSDetail(Base):
     __tablename__ = "krs_detail"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    # Tidak perlu index=True terpisah pada krs_id karena uq_krs_detail_krs_mk
+    # (krs_id, kode_mk) dan ix_krs_detail_krs_mk_nilai sudah mencakup prefix krs_id.
     krs_id: Mapped[int] = mapped_column(
         Integer,
         ForeignKey("krs.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     kode_mk: Mapped[str] = mapped_column(
         String(10),
@@ -188,6 +191,11 @@ class KRSDetail(Base):
 
     __table_args__ = (
         UniqueConstraint("krs_id", "kode_mk", name="uq_krs_detail_krs_mk"),
+        CheckConstraint(
+            "nilai IS NULL OR nilai IN ('A', 'B', 'C', 'D', 'E')",
+            name="ck_krs_detail_nilai",
+        ),
+        Index("ix_krs_detail_krs_mk_nilai", "krs_id", "kode_mk", "nilai"),
     )
 
     def __repr__(self) -> str:

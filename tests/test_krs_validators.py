@@ -4,6 +4,7 @@ from dataclasses import FrozenInstanceError
 from datetime import time
 
 import pytest
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models.krs import KRS, KRSDetail, KRSStatus, MataKuliah, SkalaNilai
@@ -490,3 +491,92 @@ def test_validation_result_immutable_dan_build_chain_kosong() -> None:
 
     with pytest.raises(ValueError):
         build_chain([])
+
+
+def test_prerequisite_validator_menolak_krs_historis_berstatus_draft(
+    db: Session,
+    skala_nilai_default,
+    mahasiswa_budi: CalonMahasiswa,
+    katalog_mk: dict[str, MataKuliah],
+) -> None:
+    """KRS semester lampau yang masih berstatus draft (belum approved) tidak diakui lulus."""
+    # Arrange: KRS 20242 berstatus draft meski kolom nilai terisi 'A'
+    krs_draft_lama = KRS(nim=mahasiswa_budi.nim, semester="20242", status=KRSStatus.DRAFT)
+    krs_draft_lama.details.append(KRSDetail(kode_mk="IF101", nilai="A"))
+    db.add(krs_draft_lama)
+    db.commit()
+
+    ctx = KRSContext(
+        nim=mahasiswa_budi.nim,
+        semester="20251",
+        existing=[],
+        new_course=katalog_mk["IF201"],
+        db=db,
+    )
+
+    # Act
+    result = PrerequisiteValidator().validate(ctx)
+
+    # Assert
+    assert result.ok is False
+    assert "Algoritma" in result.message
+
+
+@pytest.mark.parametrize("nilai_ilegal", ["a", "A+", "Z"])
+def test_krs_detail_check_constraint_menolak_nilai_tidak_valid(
+    db: Session,
+    mahasiswa_budi: CalonMahasiswa,
+    katalog_mk: dict[str, MataKuliah],
+    nilai_ilegal: str,
+) -> None:
+    """CHECK constraint ck_krs_detail_nilai menolak huruf kecil atau simbol di luar A..E."""
+    # Arrange
+    krs = KRS(nim=mahasiswa_budi.nim, semester="20242", status=KRSStatus.APPROVED)
+    krs.details.append(KRSDetail(kode_mk="IF101", nilai=nilai_ilegal))
+    db.add(krs)
+
+    # Act & Assert
+    with pytest.raises(IntegrityError):
+        db.commit()
+    db.rollback()
+
+
+def test_conflict_validator_check_all_menangkap_semua_bentrok(db: Session) -> None:
+    """check_all() menangkap seluruh jadwal bentrok (bukan hanya bentrok pertama)."""
+    # Arrange: MK panjang 08:00-12:00 bentrok dengan 2 MK sekaligus
+    mk_pagi = buat_mk("IF101", "Algoritma", 2, 1, time(8, 0), time(10, 0))
+    mk_siang = buat_mk("IF102", "Basis Data", 2, 1, time(10, 0), time(12, 0))
+    mk_panjang = buat_mk("IF300", "Praktikum Terpadu", 3, 1, time(8, 0), time(12, 0))
+    ctx = KRSContext(
+        nim="20240010001",
+        semester="20251",
+        existing=[mk_pagi, mk_siang],
+        new_course=mk_panjang,
+        db=db,
+    )
+    validator = ConflictValidator()
+
+    # Act
+    all_conflicts = validator.check_all(ctx)
+
+    # Assert
+    assert len(all_conflicts) == 2
+    assert any("Algoritma" in r.message for r in all_conflicts)
+    assert any("Basis Data" in r.message for r in all_conflicts)
+
+
+def test_build_chain_menolak_instance_duplikat_dan_reset_next() -> None:
+    """build_chain menolak instance duplikat dan membersihkan _next ekor rantai saat dipakai ulang."""
+    # Arrange
+    v_dup = DuplicateValidator()
+    v_sks = SKSValidator()
+
+    # Act & Assert: instance duplikat ditolak
+    with pytest.raises(ValueError, match="duplikat"):
+        build_chain([v_dup, v_dup])
+
+    # Rangkai v_dup -> v_sks, lalu pakai ulang v_dup sebagai rantai 1 elemen saja
+    build_chain([v_dup, v_sks])
+    assert v_dup._next is v_sks
+    build_chain([v_dup])
+    assert v_dup._next is None

@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import pytest
 from sqlalchemy import event, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app.models.krs import KRS, KRSDetail, KRSStatus, MataKuliah, SkalaNilai
@@ -176,33 +176,29 @@ def test_krs_terkunci_tangani_race_condition_pembuatan_bersamaan(
     db: Session,
     mahasiswa_budi: CalonMahasiswa,
 ) -> None:
-    """Jika flush KRS baru bentrok IntegrityError (race condition), rollback dan kunci ulang."""
-    # Arrange: siapkan KRS yang seolah baru saja dibuat oleh worker lain
+    """Atomic UPSERT + fallback IntegrityError pada _krs_terkunci aman terhadap pembuatan KRS paralel."""
+    # Arrange: KRS sudah lebih dulu dibuat oleh worker lain
     existing_krs = KRS(nim=mahasiswa_budi.nim, semester="20251", status=KRSStatus.DRAFT)
     db.add(existing_krs)
     db.commit()
 
     manager = KRSManager(db)
-    original_scalar = db.scalar
-    call_count = {"krs_select": 0}
 
-    def simulated_scalar(stmt, *args, **kwargs):
-        sql_str = str(stmt)
-        if "FROM krs" in sql_str and "calon_mahasiswa" not in sql_str:
-            call_count["krs_select"] += 1
-            # Panggilan pertama mengembalikan None untuk mensimulasikan 2 worker melihat KRS belum ada
-            if call_count["krs_select"] == 1:
-                return None
-        return original_scalar(stmt, *args, **kwargs)
+    # Act 1: Atomic UPSERT (ON CONFLICT DO NOTHING) tidak error & mengembalikan KRS yang sama
+    locked_atomic = manager._krs_terkunci(mahasiswa_budi.nim, "20251")
+    assert locked_atomic.id == existing_krs.id
 
-    # Act: _krs_terkunci mencoba insert -> terkena IntegrityError UNIQUE -> rollback -> select FOR UPDATE
-    with patch.object(db, "scalar", side_effect=simulated_scalar):
-        locked = manager._krs_terkunci(mahasiswa_budi.nim, "20251")
+    # Act 2: Simulasi fallback IntegrityError (dialek non-UPSERT) -> rollback -> SELECT FOR UPDATE
+    dup_err = IntegrityError("INSERT", {}, Exception("UNIQUE constraint failed: krs.nim, krs.semester"))
+    with patch.object(manager, "_inisialisasi_krs_atomik", side_effect=dup_err), \
+         patch.object(db, "rollback", wraps=db.rollback) as spy_rollback:
+        locked_fallback = manager._krs_terkunci(mahasiswa_budi.nim, "20251")
 
-    # Assert: berhasil mengembalikan baris KRS milik pemenang race condition
-    assert locked.id == existing_krs.id
-    assert locked.nim == mahasiswa_budi.nim
-    assert locked.semester == "20251"
+    # Assert
+    assert spy_rollback.call_count == 1
+    assert locked_fallback.id == existing_krs.id
+    assert locked_fallback.nim == mahasiswa_budi.nim
+    assert locked_fallback.semester == "20251"
 
 
 # ==============================================================================
@@ -493,3 +489,94 @@ def test_get_krs_mengembalikan_isi_dan_total_sks_bebas_n_plus_1(
     assert krs.semester == "20251"
     assert len(krs.details) == 2
     assert total_sks == 5
+
+
+def test_add_course_retry_berhasil_saat_deadlock_mysql_1213(
+    db: Session,
+    skala_nilai,
+    mahasiswa_budi: CalonMahasiswa,
+    katalog_mk: dict[str, MataKuliah],
+) -> None:
+    """Deadlock MySQL 1213 sementara ditangani dengan rollback + retry sampai berhasil."""
+    # Arrange
+    manager = KRSManager(db)
+    original_once = manager._add_course_once
+    attempts = {"count": 0}
+
+    def flaky_once(nim: str, semester: str, kode_mk: str):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise OperationalError("INSERT", {}, Exception("(1213, 'Deadlock found when trying to get lock')"))
+        return original_once(nim, semester, kode_mk)
+
+    # Act
+    with patch.object(manager, "_add_course_once", side_effect=flaky_once):
+        detail = manager.add_course(mahasiswa_budi.nim, "20251", "IF101")
+
+    # Assert
+    assert attempts["count"] == 2
+    assert detail.kode_mk == "IF101"
+
+
+def test_add_course_deadlock_exhausted_raises_krs_status_error(
+    db: Session,
+    mahasiswa_budi: CalonMahasiswa,
+) -> None:
+    """Jika seluruh percobaan retry lock gagal (database is locked), lempar KRSStatusError."""
+    # Arrange
+    manager = KRSManager(db)
+    lock_err = OperationalError("INSERT", {}, Exception("database is locked"))
+
+    # Act & Assert
+    with patch.object(manager, "_add_course_once", side_effect=lock_err):
+        with pytest.raises(KRSStatusError, match="konflik kunci database"):
+            manager.add_course(mahasiswa_budi.nim, "20251", "IF101")
+
+
+def test_add_course_integrity_error_fk_tidak_dimasking_sebagai_duplikat(
+    db: Session,
+    skala_nilai,
+    mahasiswa_budi: CalonMahasiswa,
+    katalog_mk: dict[str, MataKuliah],
+) -> None:
+    """IntegrityError FK tidak boleh disamarkan sebagai pesan MK duplikat."""
+    # Arrange
+    manager = KRSManager(db)
+    fk_err = IntegrityError("INSERT", {}, Exception("FOREIGN KEY constraint failed"))
+
+    # Act & Assert
+    with patch.object(db, "commit", side_effect=fk_err):
+        with pytest.raises(CourseNotFoundError, match="Referensi mata kuliah"):
+            manager.add_course(mahasiswa_budi.nim, "20251", "IF101")
+
+
+def test_validate_krs_sks_error_dilaporkan_sekali_bukan_duplikat_per_mk(
+    db: Session,
+    skala_nilai,
+    mahasiswa_budi: CalonMahasiswa,
+) -> None:
+    """Pelanggaran batas SKS dilaporkan tepat 1 kali di level KRS, bukan berulang N kali."""
+    # Arrange: buat 9 MK x 3 SKS = 27 SKS (> 24) tanpa bentrok & tanpa prasyarat
+    mk_list = [
+        buat_mk(f"TS{i:02d}", f"MK Test {i}", 3, (i % 6) + 1, time(7 + (i // 6) * 3, 0), time(9 + (i // 6) * 3, 0))
+        for i in range(9)
+    ]
+    db.add_all(mk_list)
+    db.flush()
+
+    krs = KRS(nim=mahasiswa_budi.nim, semester="20251", status=KRSStatus.DRAFT)
+    krs.details.extend([KRSDetail(kode_mk=m.kode_mk) for m in mk_list])
+    db.add(krs)
+    db.commit()
+
+    manager = KRSManager(db)
+
+    # Act
+    errors = manager.validate_krs(mahasiswa_budi.nim, "20251")
+
+    # Assert: SKSValidator muncul tepat 1 kali (bukan 9 kali)
+    sks_errors = [e for e in errors if e["validator"] == "SKSValidator"]
+    assert len(sks_errors) == 1
+    assert sks_errors[0]["kode_mk"] == "KRS"
+    assert "27" in sks_errors[0]["message"]
+    assert "24" in sks_errors[0]["message"]

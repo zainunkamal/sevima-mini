@@ -36,6 +36,8 @@ async def validation_exception_handler(
             msg = "Format alamat email tidak valid"
         elif "string_pattern_mismatch" in err.get("type", "") and "phone" in field_name:
             msg = "Format nomor HP tidak valid (harus nomor Indonesia dengan awalan 08, 62, atau +62)"
+        elif "string_pattern_mismatch" in err.get("type", "") and "semester" in field_name:
+            msg = "Format semester harus 5 karakter angka (YYYY1 untuk Ganjil atau YYYY2 untuk Genap, mis. '20251')"
         elif "greater_than" in err.get("type", ""):
             msg = "Nilai harus lebih besar dari 0"
 

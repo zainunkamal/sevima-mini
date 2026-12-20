@@ -1127,6 +1127,49 @@
 - **Act:** Memperbarui `tests/test_krs_validators.py` dan `tests/conftest.py`, menjalankan `pytest -v tests/test_krs_validators.py` (19/19 passed), melakukan commit, serta mencatatnya pada log penggunaan AI.
 - **Reflect:** Isolasi dependency framework web di level fixture `conftest.py` melengkapi isolasi domain pada `app/services/krs_validators.py`, sehingga seluruh lapisan bisnis KRS dapat diuji cepat secara mandiri.
 
+---
+
+### Prompt #5 (versi: V5 - Implementasi `KRSManager`, Penguncian Baris `with_for_update`, Mode Collect-All Bebas N+1 & Unit Test)
+- **Tanggal / alat AI:** 20 Desember 2026 / Antigravity (Gemini)
+- **Tujuan:** Mengimplementasikan kelas domain `KRSManager` beserta custom exceptions (`KRSError`, `KRSNotFoundError`, `KRSStatusError`, `KRSValidationError`, `CourseNotFoundError`) di [app/services/krs_manager.py](file:///home/zainun/git/istn/sevima-mini/app/services/krs_manager.py) mengikuti standar transaksi Minggu 4 (`with_for_update()`, satu transaksi atomik, `commit()` sekali di akhir, tanpa dependency FastAPI/`HTTPException`), ditambah dukungan mode *collect-all* bebas N+1 (`validate_krs`) dan suite uji [tests/test_krs_manager.py](file:///home/zainun/git/istn/sevima-mini/tests/test_krs_manager.py).
+- **Prompt:**
+  ```text
+  Konteks:
+  Melanjutkan proyek SEVIMA Mini dengan `app/models/krs.py`, `app/services/krs_queries.py`, dan `app/services/krs_validators.py`.
+  Pola transaksi proyek ini mengikuti standar Minggu 4 (`with_for_update()`, satu transaksi, commit sekali di akhir).
+
+  Tugas:
+  Buat kelas `KRSManager` beserta custom exception (`KRSError`, `KRSNotFoundError`, `KRSStatusError`, `KRSValidationError`, `CourseNotFoundError`) di `app/services/krs_manager.py`:
+  1. Konstruktor menerima `db: Session` dan `validators: list[Validator] | None = None` (dependency injection; default memakai `create_default_krs_validators()`), lalu menyusun chain memakai `build_chain`.
+  2. `_krs_terkunci(nim: str, semester: str) -> KRS`: pastikan mahasiswa dengan `nim` ada di `calon_mahasiswa`, cari baris `KRS` dengan `.with_for_update()`, buat `draft` jika belum ada, dan tangani race condition (`IntegrityError` -> rollback / ambil ulang dengan `with_for_update`).
+  3. `add_course(nim, semester, kode_mk) -> KRSDetail`: kunci KRS -> penjaga status `draft`/`revision` -> cek `MataKuliah` -> rantai validator fail-fast -> insert `KRSDetail` & `commit()` sekali -> tangkap `IntegrityError` sebagai jaring pengaman UNIQUE `(krs_id, kode_mk)`.
+  4. `remove_course(nim, semester, kode_mk) -> None`: kunci KRS -> cek status -> hapus `KRSDetail` -> commit sekali.
+  5. `validate_krs(nim, semester) -> list[dict]` (mode collect-all sebelum submit): tidak berhenti di kegagalan pertama, memanggil `_check` tiap validator untuk seluruh MK, kumpulkan semua pesan error terurut per MK, bebas N+1.
+  6. Batasan: tidak boleh mengenal FastAPI/`HTTPException`; belum membuat `submit_krs` dan `approve_krs`.
+
+  Di akhir, jelaskan singkat: mengapa baris KRS harus dikunci (`with_for_update`), kapan kunci dilepas, dan mengapa validasi + insert wajib dalam satu transaksi.
+  ```
+- **Output ringkas:**
+  1. Implementasi [app/services/krs_manager.py](file:///home/zainun/git/istn/sevima-mini/app/services/krs_manager.py):
+     - Hirarki custom exception: `KRSError` sebagai base, dengan turunan `KRSNotFoundError`, `KRSStatusError`, `KRSValidationError`, dan `CourseNotFoundError`.
+     - `KRSManager(db, validators=None)` dengan dependency injection validator dan penyusunan rantai lewat `build_chain`.
+     - `_krs_terkunci(nim, semester)` dengan validasi eksistensi NIM di `calon_mahasiswa`, penguncian `SELECT ... FOR UPDATE`, pembuatan otomatis `KRS` berstatus `draft`, serta pemulihan *race condition* (`IntegrityError` → `rollback()` → re-select `with_for_update()`).
+     - `add_course()` & `remove_course()` dalam satu transaksi atomik (`commit()` sekali di akhir, `rollback()` saat domain error/konflik integritas sehingga kunci segera dilepas dan tidak meninggalkan `KRS` yatim).
+     - `validate_krs()` dalam mode *collect-all* yang memanggil `_check()` seluruh validator untuk tiap MK (terurut per `kode_mk`) dengan jumlah query konstan (4 query, bebas N+1).
+  2. Penambahan query batch `prasyarat_belum_lulus_batch()` pada [app/services/krs_queries.py](file:///home/zainun/git/istn/sevima-mini/app/services/krs_queries.py) dan dukungan cache opsional `unmet_prerequisites_cache` pada `KRSContext` / `PrerequisiteValidator` di [app/services/krs_validators.py](file:///home/zainun/git/istn/sevima-mini/app/services/krs_validators.py) serta ekspor di [app/services/__init__.py](file:///home/zainun/git/istn/sevima-mini/app/services/__init__.py).
+  3. Penambahan 15 tes baru pada [tests/test_krs_manager.py](file:///home/zainun/git/istn/sevima-mini/tests/test_krs_manager.py); hasil eksekusi `pytest -v tests/test_krs_validators.py tests/test_krs_manager.py` menunjukkan **`34 passed in 1.83s`**.
+- **Keputusan Arsitektur Utama:**
+  1. **Header Row Lock sebagai Mutex Per-(NIM, Semester):** Mengunci baris `krs` dengan `with_for_update()` menserialisasi mutasi paralel pada KRS mahasiswa yang sama sehingga anomali *write skew* (total SKS > 24 atau jadwal bentrok dari 2 request bersamaan) mustahil terjadi.
+  2. **Batch Preload untuk Collect-All Bebas N+1:** Menyediakan `prasyarat_belum_lulus_batch()` + `unmet_prerequisites_cache` di `KRSContext` memungkinkan `validate_krs()` tetap menggunakan `validator._check(ctx)` (konsisten dengan DI validator kustom) tanpa menjalankan query SQL di dalam perulangan mata kuliah.
+- **Commit terkait:** `62d0a3b` - `feat(krs): implement KRSManager with row locking, single-transaction mutations, and collect-all validation [AI-Assisted]`
+
+### Refleksi (Observe - Plan - Act - Reflect)
+- **Observe:** Menggabungkan validator *fail-fast* (`add_course`) dan mode *collect-all* (`validate_krs`) pada satu manager membutuhkan perhatian khusus pada dua aspek: integritas konkurensi (penguncian baris + rollback bersih saat error) dan pencegahan N+1 ketika memvalidasi banyak mata kuliah sekaligus.
+- **Plan:** Menerapkan `_krs_terkunci()` dengan `with_for_update()` dan penanganan `IntegrityError` untuk *race condition*, menyatukan validasi dan mutasi ke satu `commit()`, serta menambahkan batch query prasyarat agar `validate_krs()` mengeksekusi jumlah query konstan.
+- **Act:** Mengimplementasikan `app/services/krs_manager.py`, menambahkan `prasyarat_belum_lulus_batch()` di `krs_queries.py`, memperluas `KRSContext` dengan cache opsional, menulis 15 unit test di `tests/test_krs_manager.py` (termasuk verifikasi jumlah query = 4 dan AST bebas FastAPI), dan memastikan 34/34 tes pytest lulus.
+- **Reflect:** Pengujian langsung terhadap jumlah query SQL (`before_cursor_execute`) dan simulasi *race condition* `IntegrityError` memastikan jaminan konkurensi serta performa bebas N+1 benar-benar terbukti secara empiris.
+
+
 
 
 

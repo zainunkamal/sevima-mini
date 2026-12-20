@@ -8,15 +8,18 @@ Tidak ada business logic di dalam router.
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Path, Response, status
+from fastapi import APIRouter, Body, Depends, Path, Response, status
 from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.schemas.krs import (
     AddCourseRequest,
+    ApproveKRSRequest,
     KRSDetailOut,
     KRSOut,
     KRSValidationReportOut,
+    ReviseKRSRequest,
+    SubmitKRSRequest,
 )
 from app.services.krs_manager import KRSManager
 
@@ -200,3 +203,263 @@ def get_krs(
 ) -> KRSOut:
     """Mendelegasikan pengambilan isi KRS ke KRSManager.get_krs()."""
     return KRSManager(db).get_krs(nim=nim, semester=semester)
+
+
+@router.post(
+    "/{nim}/{semester}/submit",
+    response_model=KRSOut,
+    status_code=status.HTTP_200_OK,
+    summary="Ajukan (Submit) KRS ke Dosen PA",
+    description=(
+        "Mengajukan KRS mahasiswa dari status `draft` atau `revision` menjadi `submitted` "
+        "untuk diperiksa dan disetujui oleh dosen pembimbing akademik (PA).\n\n"
+        "- Menjalankan validasi menyeluruh (mode collect-all) dan menolak KRS kosong.\n"
+        "- Mencatat waktu pengajuan (`submitted_at`), menaikkan `version`, dan menulis log `KRSLog` "
+        "dalam satu transaksi atomik."
+    ),
+    responses={
+        400: {
+            "description": (
+                "KRS kosong, format semester/payload tidak valid, atau validasi mata kuliah gagal "
+                "(perbaiki seluruh kesalahan yang dilaporkan lalu ajukan kembali)"
+            ),
+            "content": {
+                "application/json": {
+                    "example": {
+                        "detail": (
+                            "KRS tidak dapat diajukan karena belum memiliki mata kuliah. "
+                            "Tambahkan minimal satu mata kuliah sebelum mengajukan KRS."
+                        )
+                    }
+                }
+            },
+        },
+        403: {
+            "description": (
+                "Pemohon bukan pemilik KRS (gunakan NIM pemilik KRS sendiri untuk mengajukan)"
+            ),
+            "content": {
+                "application/json": {
+                    "example": {
+                        "detail": (
+                            "Anda bukan pemilik KRS ini; mahasiswa hanya dapat mengajukan KRS miliknya sendiri."
+                        )
+                    }
+                }
+            },
+        },
+        404: {
+            "description": (
+                "Mahasiswa (NIM) atau KRS pada semester tersebut tidak ditemukan "
+                "(pastikan NIM valid dan minimal satu mata kuliah sudah ditambahkan)"
+            ),
+            "content": {
+                "application/json": {
+                    "example": {
+                        "detail": "KRS untuk NIM '20240010001' pada semester '20251' tidak ditemukan."
+                    }
+                }
+            },
+        },
+        409: {
+            "description": (
+                "Transisi status tidak diizinkan (KRS sudah submitted/approved) atau konflik versi/kunci "
+                "(muat ulang status KRS sebelum mencoba lagi)"
+            ),
+            "content": {
+                "application/json": {
+                    "example": {
+                        "detail": "Transisi tidak diizinkan: submitted -> submitted untuk aktor 'mahasiswa'."
+                    }
+                }
+            },
+        },
+    },
+)
+def submit_krs(
+    nim: NimPath,
+    semester: SemesterPath,
+    payload: SubmitKRSRequest = Body(default_factory=SubmitKRSRequest),
+    db: Session = Depends(get_db),
+) -> KRSOut:
+    """Mendelegasikan pengajuan KRS ke KRSManager.submit_krs()."""
+    return KRSManager(db).submit_krs(
+        nim=nim,
+        semester=semester,
+        requester_nim=payload.requester_nim,
+    )
+
+
+@router.post(
+    "/{nim}/{semester}/approve",
+    response_model=KRSOut,
+    status_code=status.HTTP_200_OK,
+    summary="Setujui (Approve) KRS oleh Dosen PA",
+    description=(
+        "Menyetujui KRS mahasiswa dari status `submitted` menjadi `approved` (status akhir) "
+        "oleh dosen pembimbing akademik (PA) yang terdaftar.\n\n"
+        "- Memverifikasi kepemilikan dosen PA dan penguncian optimis (`version`).\n"
+        "- Mencatat `approved_at`, `KRSLog` (`approve`), dan `Notifikasi` ke mahasiswa "
+        "dalam satu transaksi atomik."
+    ),
+    responses={
+        400: {
+            "description": (
+                "Payload atau parameter path tidak valid (pastikan `dosen_pa_id` terisi dan `version` >= 1)"
+            ),
+            "content": {
+                "application/json": {
+                    "example": {
+                        "detail": "Data pendaftaran yang dikirimkan tidak valid",
+                        "errors": ["version: Input should be greater than or equal to 1"],
+                    }
+                }
+            },
+        },
+        403: {
+            "description": (
+                "Dosen bukan dosen PA yang terdaftar pada KRS mahasiswa ini "
+                "(hanya dosen PA terdaftar yang berwenang menyetujui)"
+            ),
+            "content": {
+                "application/json": {
+                    "example": {
+                        "detail": (
+                            "Anda bukan dosen PA mahasiswa ini; hanya dosen PA yang terdaftar "
+                            "yang dapat menyetujui KRS."
+                        )
+                    }
+                }
+            },
+        },
+        404: {
+            "description": (
+                "Mahasiswa (NIM) atau KRS pada semester tersebut tidak ditemukan "
+                "(periksa kembali NIM dan kode semester)"
+            ),
+            "content": {
+                "application/json": {
+                    "example": {
+                        "detail": "KRS untuk NIM '20240010001' pada semester '20251' tidak ditemukan."
+                    }
+                }
+            },
+        },
+        409: {
+            "description": (
+                "Versi KRS sudah berubah sejak halaman dibuka atau status KRS bukan `submitted` "
+                "(muat ulang halaman KRS dan periksa ulang sebelum menyetujui)"
+            ),
+            "content": {
+                "application/json": {
+                    "example": {
+                        "detail": (
+                            "KRS telah berubah sejak halaman dibuka; silakan muat ulang sebelum menyetujui."
+                        )
+                    }
+                }
+            },
+        },
+    },
+)
+def approve_krs(
+    nim: NimPath,
+    semester: SemesterPath,
+    payload: ApproveKRSRequest,
+    db: Session = Depends(get_db),
+) -> KRSOut:
+    """Mendelegasikan persetujuan KRS ke KRSManager.approve_krs()."""
+    return KRSManager(db).approve_krs(
+        nim=nim,
+        semester=semester,
+        dosen_pa_id=payload.dosen_pa_id,
+        version=payload.version,
+    )
+
+
+@router.post(
+    "/{nim}/{semester}/revise",
+    response_model=KRSOut,
+    status_code=status.HTTP_200_OK,
+    summary="Minta Revisi KRS oleh Dosen PA",
+    description=(
+        "Mengembalikan KRS mahasiswa dari status `submitted` ke `revision` beserta catatan perbaikan "
+        "agar mahasiswa dapat mengubah mata kuliah dan mengajukan ulang.\n\n"
+        "- Memverifikasi kepemilikan dosen PA, versi optimis (jika dikirim), dan catatan revisi wajib diisi.\n"
+        "- Menyimpan `catatan_revisi`, `KRSLog` (`revise`), dan `Notifikasi` ke mahasiswa "
+        "dalam satu transaksi atomik."
+    ),
+    responses={
+        400: {
+            "description": (
+                "Catatan revisi kosong/terlalu pendek atau format payload tidak valid "
+                "(isi catatan revisi minimal 3 karakter non-whitespace)"
+            ),
+            "content": {
+                "application/json": {
+                    "example": {
+                        "detail": "Catatan revisi wajib diisi dan tidak boleh kosong."
+                    }
+                }
+            },
+        },
+        403: {
+            "description": (
+                "Dosen bukan dosen PA yang terdaftar pada KRS mahasiswa ini "
+                "(hanya dosen PA terdaftar yang berwenang meminta revisi)"
+            ),
+            "content": {
+                "application/json": {
+                    "example": {
+                        "detail": (
+                            "Anda bukan dosen PA mahasiswa ini; hanya dosen PA yang terdaftar "
+                            "yang dapat meminta revisi KRS."
+                        )
+                    }
+                }
+            },
+        },
+        404: {
+            "description": (
+                "Mahasiswa (NIM) atau KRS pada semester tersebut tidak ditemukan "
+                "(periksa kembali NIM dan kode semester)"
+            ),
+            "content": {
+                "application/json": {
+                    "example": {
+                        "detail": "KRS untuk NIM '20240010001' pada semester '20251' tidak ditemukan."
+                    }
+                }
+            },
+        },
+        409: {
+            "description": (
+                "Versi KRS sudah berubah sejak halaman dibuka atau status KRS bukan `submitted` "
+                "(muat ulang halaman KRS sebelum meminta revisi)"
+            ),
+            "content": {
+                "application/json": {
+                    "example": {
+                        "detail": (
+                            "KRS telah berubah sejak halaman dibuka; silakan muat ulang sebelum meminta revisi."
+                        )
+                    }
+                }
+            },
+        },
+    },
+)
+def revise_krs(
+    nim: NimPath,
+    semester: SemesterPath,
+    payload: ReviseKRSRequest,
+    db: Session = Depends(get_db),
+) -> KRSOut:
+    """Mendelegasikan permintaan revisi KRS ke KRSManager.revise_krs()."""
+    return KRSManager(db).revise_krs(
+        nim=nim,
+        semester=semester,
+        dosen_pa_id=payload.dosen_pa_id,
+        catatan=payload.catatan,
+        version=payload.version,
+    )

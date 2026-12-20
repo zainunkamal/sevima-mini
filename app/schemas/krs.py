@@ -1,6 +1,6 @@
 """Skema Pydantic v2 (request/response DTO) untuk modul Kartu Rencana Studi (KRS)."""
 
-from datetime import time
+from datetime import datetime, time
 import re
 from typing import Optional
 
@@ -51,6 +51,85 @@ class AddCourseRequest(BaseModel):
         return value
 
 
+class SubmitKRSRequest(BaseModel):
+    """Payload request opsional untuk pengajuan (submit) KRS oleh mahasiswa."""
+
+    requester_nim: Optional[str] = Field(
+        default=None,
+        min_length=1,
+        max_length=20,
+        description=(
+            "NIM pemohon untuk simulasi pemeriksaan kepemilikan sementara "
+            "sebelum modul autentikasi/login aktif (opsional)."
+        ),
+        examples=["20240010001"],
+    )
+
+    @field_validator("requester_nim", mode="before")
+    @classmethod
+    def strip_requester_nim(cls, value: Optional[str]) -> Optional[str]:
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
+
+class ApproveKRSRequest(BaseModel):
+    """Payload request persetujuan (approve) KRS oleh dosen PA terdaftar."""
+
+    dosen_pa_id: str = Field(
+        ...,
+        min_length=1,
+        max_length=50,
+        description="ID/kode dosen PA yang terdaftar pada KRS mahasiswa",
+        examples=["DOSEN01"],
+    )
+    version: int = Field(
+        ...,
+        ge=1,
+        description="Nomor versi KRS saat halaman dibuka untuk penguncian optimis (>= 1)",
+        examples=[2],
+    )
+
+    @field_validator("dosen_pa_id", mode="before")
+    @classmethod
+    def strip_dosen_pa_id(cls, value: str) -> str:
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
+
+class ReviseKRSRequest(BaseModel):
+    """Payload request permintaan revisi KRS oleh dosen PA terdaftar."""
+
+    dosen_pa_id: str = Field(
+        ...,
+        min_length=1,
+        max_length=50,
+        description="ID/kode dosen PA yang terdaftar pada KRS mahasiswa",
+        examples=["DOSEN01"],
+    )
+    catatan: str = Field(
+        ...,
+        min_length=3,
+        max_length=1000,
+        description="Catatan revisi wajib diisi oleh dosen PA (minimal 3 karakter non-whitespace)",
+        examples=["Tambahkan mata kuliah wajib Basis Data dan perbaiki jadwal bentrok."],
+    )
+    version: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description="Nomor versi KRS opsional untuk penguncian optimis (jika diisi, harus >= 1)",
+        examples=[2],
+    )
+
+    @field_validator("dosen_pa_id", "catatan", mode="before")
+    @classmethod
+    def strip_fields(cls, value: str) -> str:
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
+
 class MataKuliahOut(BaseModel):
     """Representasi ringkas data mata kuliah pada detail KRS."""
 
@@ -77,13 +156,18 @@ class KRSDetailOut(BaseModel):
 
 
 class KRSOut(BaseModel):
-    """Output lengkap isi KRS mahasiswa pada satu semester beserta total SKS."""
+    """Output lengkap isi KRS mahasiswa pada satu semester beserta metadata workflow dan total SKS."""
 
     id: int
     nim: str
     semester: str
     status: KRSStatus
     dosen_pa: Optional[str] = None
+    version: int
+    submitted_at: Optional[datetime] = None
+    approved_at: Optional[datetime] = None
+    diubah_pada: datetime
+    catatan_revisi: Optional[str] = None
     details: list[KRSDetailOut] = Field(default_factory=list)
 
     model_config = ConfigDict(from_attributes=True)

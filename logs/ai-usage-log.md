@@ -1025,6 +1025,61 @@
 - **Act:** Mengimplementasikan `app/services/krs_queries.py`, mengekspornya di `app/services/__init__.py`, menjalankan pengujian seluruh skenario batas dengan penghitung query (`query_count == 1`), dan melakukan commit perubahan beserta pencatatan log AI.
 - **Reflect:** Memeriksa langsung `EXPLAIN QUERY PLAN` membantu melihat secara objektif perbedaan antara indeks biasa (`USING INDEX` pada `krs_detail`) dan covering index (`USING COVERING INDEX` pada `krs`), sehingga usulan indeks tambahan didasarkan pada bukti eksekusi nyata, bukan sekadar asumsi.
 
+---
+
+### Prompt #3 (versi: V3 - Implementasi Chain of Responsibility Validator KRS & Unit Test)
+- **Tanggal / alat AI:** 20 Desember 2026 / Antigravity (Gemini)
+- **Tujuan:** Mengimplementasikan pola *Chain of Responsibility* (+ *Template Method*) pada [app/services/krs_validators.py](file:///home/zainun/git/istn/sevima-mini/app/services/krs_validators.py) untuk validasi penambahan mata kuliah ke KRS secara *fail-fast*, bebas N+1 query, dan tanpa dependency ke FastAPI/HTTP, dilengkapi unit test komprehensif di [tests/test_krs_validators.py](file:///home/zainun/git/istn/sevima-mini/tests/test_krs_validators.py).
+- **Prompt:**
+  ```text
+  Anda adalah arsitek OOP senior.
+
+  Konteks:
+  Melanjutkan proyek SEVIMA Mini (Python 3, SQLAlchemy 2.0) dengan model di `app/models/krs.py` dan fungsi `prasyarat_belum_lulus` di `app/services/krs_queries.py`.
+
+  Tugas:
+  Implementasikan pola Chain of Responsibility di `app/services/krs_validators.py` untuk validasi penambahan mata kuliah ke KRS:
+  1. `ValidationResult`: `@dataclass(frozen=True)` dengan atribut `ok: bool` dan `message: str = ""`.
+  2. `KRSContext`: `@dataclass` berisi `nim: str`, `semester: str`, `existing: list[MataKuliah]` (mata kuliah yang sudah ada di KRS), `new_course: MataKuliah`, dan `db: Session`.
+  3. `Validator(ABC)`:
+     - `set_next(nxt: Validator) -> Validator` (menyimpan validator berikutnya dan mengembalikannya agar bisa dirangkai).
+     - `validate(ctx: KRSContext) -> ValidationResult` (mesin rantai / Template Method: memanggil `_check(ctx)`; jika gagal atau `_next is None`, langsung kembalikan hasil; jika lolos, teruskan ke `_next.validate(ctx)`).
+     - `_check(ctx: KRSContext) -> ValidationResult` sebagai `@abstractmethod`.
+  4. Konstanta tunggal `MAX_SKS = 24` (tidak boleh ada angka 24 berserakan di luar konstanta).
+  5. Empat validator konkret:
+     - `DuplicateValidator`: cek apakah `new_course.kode_mk` sudah ada di `existing`. Pesan menyebut nama/kode MK ("Mata kuliah ... sudah ada di KRS").
+     - `SKSValidator`: jumlahkan SKS `existing` + `new_course.sks`; tepat 24 SKS MASIH diizinkan; jika > 24 tolak dengan pesan menyebut angka (contoh: "Total SKS 27 melebihi batas 24").
+     - `PrerequisiteValidator`: panggil `prasyarat_belum_lulus`; jika ada yang belum lulus, tolak dengan pesan menyebut nama mata kuliah prasyaratnya (contoh: "Prasyarat tidak terpenuhi: Algoritma").
+     - `ConflictValidator`: cek bentrok jadwal dengan rumus irisan interval: `hari sama AND mulai_1 < selesai_2 AND mulai_2 < selesai_1` (jadwal bersambung mis. selesai 11.30 & mulai 11.30 TIDAK bentrok). Pesan menyebut kedua nama mata kuliah yang bertabrakan beserta harinya.
+  6. Fungsi `build_chain(validators: list[Validator]) -> Validator` dan `create_default_krs_validators() -> list[Validator]` dengan urutan:
+     `DuplicateValidator -> SKSValidator -> PrerequisiteValidator -> ConflictValidator` (berikan komentar alasan urutan ini).
+
+  Batasan:
+  - Rantai berhenti di kegagalan pertama (fail-fast).
+  - Tidak ada query di dalam perulangan (hindari N+1).
+  - Tidak ada dependency ke FastAPI/HTTP di modul ini.
+
+  Format output: kode lengkap `app/services/krs_validators.py`, lalu ringkasan singkat urutan validasi.
+  ```
+- **Output ringkas:**
+  1. Implementasi pola *Chain of Responsibility* + *Template Method* pada [app/services/krs_validators.py](file:///home/zainun/git/istn/sevima-mini/app/services/krs_validators.py):
+     - `ValidationResult` (`@dataclass(frozen=True)`), `KRSContext` (`@dataclass`), `Validator(ABC)` dengan `set_next`, `validate`, dan `@abstractmethod _check`, serta konstanta tunggal `MAX_SKS = 24`.
+     - Empat validator konkret: `DuplicateValidator`, `SKSValidator`, `PrerequisiteValidator`, dan `ConflictValidator` (irisan interval ketat `<` sehingga jadwal bersambung `11:30`–`11:30` tidak bentrok).
+     - `build_chain()` dan `create_default_krs_validators()` dengan urutan `DuplicateValidator -> SKSValidator -> PrerequisiteValidator -> ConflictValidator`.
+  2. Pembaruan [app/services/__init__.py](file:///home/zainun/git/istn/sevima-mini/app/services/__init__.py) menggunakan PEP 562 lazy `__getattr__` untuk ekspor modul `pmb`, sehingga import `app.services.krs_validators` benar-benar bebas dari dependency transitif FastAPI/HTTP.
+  3. Penambahan 19 unit test pada [tests/test_krs_validators.py](file:///home/zainun/git/istn/sevima-mini/tests/test_krs_validators.py) (seluruh 19/19 tes lolos): memverifikasi immutability (`FrozenInstanceError`), abstraksi `Validator()` (`TypeError`), batas tepat `MAX_SKS = 24`, jadwal bersambung, fail-fast dengan 0 query DB pada kegagalan `Duplicate`/`SKS`, dan tepat 1 query DB pada `PrerequisiteValidator`.
+- **Keputusan Arsitektur Utama:**
+  1. **Fail-Fast Ordered Chain:** Pemeriksaan in-memory termurah (`DuplicateValidator`, `SKSValidator`) diletakkan sebelum pemeriksaan database (`PrerequisiteValidator`) agar request invalid ditolak dengan 0 query DB, lalu diakhiri `ConflictValidator` agar pelanggaran syarat akademik dilaporkan sebelum konflik slot jadwal.
+  2. **Pure Domain Isolation (PEP 562 Lazy Package Export):** Memisahkan domain validator sepenuhnya dari framework HTTP (FastAPI) sehingga mudah diuji secara terisolasi dan dapat digunakan ulang dari CLI/worker/service lain.
+- **Commit terkait:** `b3ed7bf` - `feat(krs): implement Chain of Responsibility KRS validators and unit tests [AI-Assisted]`
+
+### Refleksi (Observe - Plan - Act - Reflect)
+- **Observe:** Validasi KRS melibatkan beberapa aturan independen dengan biaya eksekusi berbeda (in-memory vs query database), sehingga memerlukan arsitektur modular yang mudah diperluas tanpa menumpuk percabangan `if-else` di satu fungsi monolitik.
+- **Plan:** Memodelkan setiap aturan sebagai handler `Validator(ABC)` tersendiri dalam pola *Chain of Responsibility* yang dirangkai via `build_chain()`, serta memverifikasi perilaku *fail-fast*, immutability `ValidationResult`, dan jumlah query SQL menggunakan unit test terisolasi.
+- **Act:** Mengimplementasikan `app/services/krs_validators.py`, menyempurnakan lazy export di `app/services/__init__.py`, menulis dan menjalankan 19 unit test di `tests/test_krs_validators.py` (100% lulus), serta memverifikasi langsung perilaku `FrozenInstanceError` dan `TypeError` untuk kelas abstrak.
+- **Reflect:** Pengujian eksplisit terhadap jumlah query SQL (`before_cursor_execute`) dan kontrak OOP (`frozen=True`, `ABC`) memastikan pola desain tidak hanya rapi di atas kertas, tetapi juga benar-benar bebas N+1 dan tahan terhadap mutasi tak disengaja di runtime.
+
+
 
 
 

@@ -1260,6 +1260,45 @@
 - **Act:** Menerapkan seluruh perbaikan pada 6 berkas aplikasi + 1 migrasi Alembic baru + 3 berkas tes (termasuk `tests/test_api_krs.py`), memverifikasi siklus migrasi `upgrade/downgrade/upgrade`, dan menjalankan seluruh 114 tes pytest lintas modul PMB & KRS (100% lulus).
 - **Reflect:** Memisahkan fase *review-only audit* sebelum *fix* memungkinkan identifikasi kelemahan konkurensi dan desain OOP secara mendalam; seluruh 114 tes hijau mengonfirmasi modul KRS kini kokoh baik untuk SQLite pengembangan maupun MySQL InnoDB produksi.
 
+---
+
+### Prompt #8 (versi: V8 - Skrip Uji Konkurensi KRS `threading.Barrier` & Perbaikan MySQL InnoDB `REPEATABLE READ` Stale Snapshot)
+- **Tanggal / alat AI:** 20 Desember 2026 / Antigravity (Gemini)
+- **Tujuan:** Membuat skrip uji konkurensi manual [scripts/test_concurrent_krs.py](file:///home/zainun/git/istn/sevima-mini/scripts/test_concurrent_krs.py) memakai `requests`, `threading`, dan `threading.Barrier` untuk menembakkan 2 request paralel `POST /api/krs/courses` (+3 SKS vs +3 SKS pada kondisi awal KRS Budi 21 SKS) terhadap server multi-worker MySQL, serta memperbaiki temuan empiris *write skew* 27 SKS akibat *stale MVCC snapshot* di MySQL InnoDB `REPEATABLE READ`.
+- **Prompt:**
+  ```text
+  Konteks:
+  Endpoint `POST /api/krs/courses` pada proyek SEVIMA Mini (berjalan terhadap MySQL untuk menguji `SELECT ... FOR UPDATE`, mengikuti pola `scripts/test_concurrent_approval.py` dari Minggu 4).
+
+  Tugas:
+  Buat skrip Python `scripts/test_concurrent_krs.py` menggunakan `requests` dan `threading` (dengan `threading.Barrier` agar kedua request benar-benar menembak server pada milidetik yang sama):
+  1. Gunakan data dummy (mahasiswa "Budi", semester `"20251"`).
+  2. Asumsikan/siapkan kondisi awal KRS Budi sudah terisi 21 SKS.
+  3. Kirim 2 request paralel `POST /api/krs/courses` untuk dua mata kuliah berbeda yang masing-masing berbobot 3 SKS (mis. Statistika 3 SKS dan Basis Data 3 SKS) — ulangi untuk beberapa ronde uji jika perlu.
+  4. Verifikasi otomatis:
+     - Tepat 1 request berhasil (HTTP 201/200) dan 1 request ditolak (HTTP 400) dengan pesan "Total SKS 27 melebihi batas 24".
+     - Total SKS akhir di database TIDAK PERNAH melebihi 24.
+  5. Jelaskan cara menjalankannya terhadap MySQL dan bukti apa yang perlu di-screenshot untuk `perbaikan/minggu-05/README.md`.
+  ```
+- **Output ringkas:**
+  1. Skrip uji konkurensi [scripts/test_concurrent_krs.py](file:///home/zainun/git/istn/sevima-mini/scripts/test_concurrent_krs.py):
+     - Otomatis mendaftarkan & menyetujui mahasiswa dummy `"Budi"` (atau menerima `--nim` eksisting), menyiapkan KRS semester `"20251"` hingga tepat **21 SKS** (8 mata kuliah dasar non-bentrok), lalu menembakkan `N` ronde paralel menggunakan `threading.Barrier(2)` untuk `IF202` (Basis Data, 3 SKS) vs `IF107` (Rekayasa Perangkat Lunak, 3 SKS).
+     - Memverifikasi otomatis tiap ronde: tepat 1 HTTP `201` + 1 HTTP `400 "Total SKS 27 melebihi batas 24"` dan `total_sks <= 24` di database, lalu mereset MK pemenang sebelum ronde berikutnya.
+  2. **Temuan Empiris Kritis di MySQL & Perbaikan pada [app/services/krs_manager.py](file:///home/zainun/git/istn/sevima-mini/app/services/krs_manager.py#L207-L261):**
+     - Saat dijalankan terhadap MySQL multi-worker, skrip berhasil menangkap *write skew* (27 SKS pada 4 dari 5 ronde) akibat mekanisme **MySQL InnoDB `REPEATABLE READ` MVCC**: `SELECT` pertama pada `calon_mahasiswa` membekukan snapshot transaksi di 21 SKS sebelum `FOR UPDATE` pada `krs`, sehingga `SELECT` non-locking berikutnya pada `krs_detail` tetap membaca snapshot lama 21 SKS meski sudah mengantre di kunci `krs`.
+     - Perbaikan: menambahkan `current_read=True` pada `_ambil_mk_dalam_krs()` di jalur mutasi `add_course()` dengan melakukan locking read `SELECT krs_detail.kode_mk ... WHERE krs_id = :id FOR UPDATE` (*current read* yang selalu melihat baris committed terbaru) lalu membaca master `mata_kuliah` secara terpisah (`WHERE kode_mk IN (...)`) tanpa mengunci tabel `mata_kuliah` untuk mahasiswa lain.
+  3. **Verifikasi Pasca-Perbaikan:** Eksekusi **10 ronde paralel** terhadap MySQL live (`uvicorn --workers 4`) lolos **10/10 ronde** (`Total SKS di DB = 24 SKS`, 0 *write skew*), dan seluruh **46/46 tes pytest KRS** tetap lulus.
+- **Keputusan Arsitektur Utama:**
+  1. **Current Read pada Tabel Child (`krs_detail FOR UPDATE`) di `REPEATABLE READ`:** Membuktikan secara empiris bahwa mengunci baris header `krs` saja tidak cukup di InnoDB `REPEATABLE READ` jika bacaan `krs_detail` tetap berupa *consistent non-locking snapshot read*; `SELECT ... FOR UPDATE` pada `krs_detail` milik `krs_id` tersebut memaksa *current read* tanpa menimbulkan kontensi lock pada tabel `mata_kuliah`.
+- **Commit terkait:** `4a84439` - `feat(krs): add concurrent KRS test script and fix MySQL InnoDB REPEATABLE READ write skew [AI-Assisted]`
+
+### Refleksi (Observe - Plan - Act - Reflect)
+- **Observe:** Pengujian unit di SQLite tidak dapat mereproduksi semantik MVCC `REPEATABLE READ` milik MySQL InnoDB; saat skrip `test_concurrent_krs.py` dijalankan langsung terhadap MySQL dengan `uvicorn --workers 4`, terbukti terjadi *write skew* 27 SKS karena bacaan `krs_detail` menggunakan snapshot MVCC lama.
+- **Plan:** Memaksa *current read* pada `krs_detail` milik `krs_id` di dalam `add_course()` memakai `.with_for_update()` sembari memisahkan query baca tabel master `mata_kuliah` agar tidak memblokir transaksi mahasiswa lain, lalu menguji ulang 10 ronde paralel langsung ke MySQL.
+- **Act:** Membuat `scripts/test_concurrent_krs.py`, memperbaiki `_ambil_mk_dalam_krs(..., current_read=True)` di `app/services/krs_manager.py`, memverifikasi 10/10 ronde paralel di MySQL multi-worker (`24 SKS`, 0 anomali) dan 46/46 tes pytest KRS, lalu melakukan commit dan pencatatan log AI.
+- **Reflect:** Pengujian konkurensi empiris terhadap mesin basis data produksi (MySQL InnoDB multi-worker) adalah jaring pengaman yang tak tergantikan—satu kali eksekusi langsung mengungkap *subtle MVCC write skew bug* yang tidak terdeteksi oleh seluruh 114 unit test in-memory SQLite.
+
+
 
 
 

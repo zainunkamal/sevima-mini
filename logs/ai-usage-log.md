@@ -1211,6 +1211,56 @@
 - **Act:** Membuat `app/schemas/krs.py` dan `app/routers/krs.py`, mendaftarkan router di `app/main.py`, memperbarui `app/seed.py` dan `tests/test_coverage_edge_cases.py`, memverifikasi keempat endpoint lewat `TestClient` serta seluruh suite `pytest`, lalu melakukan commit dan pencatatan log AI.
 - **Reflect:** Menjalankan suite pengujian lintas modul (`PMB + KRS`) sebelum commit sangat bernilai untuk menangkap regresi tak terduga seperti perbedaan mock API SQLAlchemy 1.x vs 2.0 dan benturan handler validasi global.
 
+---
+
+### Prompt #7 (versi: V7 - Audit Kritis Modul KRS & Perbaikan Menyeluruh: Gap-Lock Deadlock, Indeks Covering, Validasi Collect-All & Path Parameter)
+- **Tanggal / alat AI:** 20 Desember 2026 / Antigravity (Gemini)
+- **Tujuan:** Melakukan audit kritis terhadap seluruh kode modul KRS (`app/models/krs.py`, migrasi Alembic KRS, `app/services/krs_queries.py`, `app/services/krs_validators.py`, `app/services/krs_manager.py`, dan `app/routers/krs.py`) pada 9 aspek risiko (arah relasi prasyarat, jadwal bentrok, perbandingan nilai/NULL, batas 24 SKS, N+1, atomisitas transaksi, row locking & race condition, isolasi HTTP, dan perbedaan SQLite vs MySQL), lalu menerapkan seluruh perbaikan beserta migrasi Alembic `20261220_0004` dan tes regresi.
+- **Prompt:**
+  ```text
+  Tinjau seluruh kode modul KRS yang baru kita buat (`app/models/krs.py`, migrasi Alembic KRS, `app/services/krs_queries.py`, `app/services/krs_validators.py`, `app/services/krs_manager.py`, dan `app/routers/krs.py`).
+
+  Sebutkan kelemahan terbesar, diurutkan dari yang paling berisiko. Periksa khusus:
+  1. Relationship `prasyarat` yang terbalik (`primaryjoin` vs `secondaryjoin`).
+  2. Jadwal bentrok yang hanya membandingkan `jam_mulai` atau salah pakai `<=` untuk jadwal bersambung.
+  3. Nilai huruf dibandingkan sebagai string, atau `nilai IS NULL` lolos prasyarat.
+  4. Tepat 24 SKS salah ditolak, atau angka 24 hardcoded di luar konstanta.
+  5. Query di dalam perulangan (N+1) di `PrerequisiteValidator` atau `validate_krs`.
+  6. Validasi dan insert tidak berada dalam satu transaksi, atau `commit()` dipanggil terlalu awal.
+  7. Baris KRS tidak dikunci (`with_for_update`), atau race condition saat KRS pertama kali dibuat.
+  8. Kebocoran concern HTTP di `KRSManager`.
+  9. Perbedaan perilaku row locking antara SQLite dan MySQL.
+
+  JANGAN memperbaiki kode dulu, hanya berikan kritik tajam dan spesifik beserta baris/file-nya.
+
+  [Dilanjutkan instruksi pengguna:]
+  oke sekarang kamu pebaiki dan coba test lagi
+  ```
+- **Output ringkas:**
+  1. **Mitigasi Gap-Lock Deadlock (MySQL 1213) & Konflik Lock SQLite** di [app/services/krs_manager.py](file:///home/zainun/git/istn/sevima-mini/app/services/krs_manager.py):
+     - Menambahkan `_inisialisasi_krs_atomik()` (atomic UPSERT `ON DUPLICATE KEY UPDATE` untuk MySQL / `ON CONFLICT DO NOTHING` untuk SQLite / savepoint fallback) sebelum `SELECT ... FOR UPDATE` agar InnoDB mengambil Record Lock murni, bukan Gap Lock.
+     - Menambahkan `_run_with_lock_retry()` (maksimal 3 percobaan dengan rollback bersih) untuk menangani `OperationalError` sementara (MySQL 1213/1205 & SQLite `database is locked`).
+  2. **Eliminasi Blind Masking `IntegrityError`** di [app/services/krs_manager.py](file:///home/zainun/git/istn/sevima-mini/app/services/krs_manager.py): membedakan error `UNIQUE` (`KRSValidationError`), error `FOREIGN KEY` (`CourseNotFoundError`), dan error integritas lainnya (`KRSError`).
+  3. **Penguatan Integritas Riwayat Prasyarat, Nilai Huruf & Indeks**:
+     - Menambahkan filter `KRS.status == KRSStatus.APPROVED` pada `prasyarat_belum_lulus()`, `PRASYARAT_BELUM_LULUS_SQL`, dan `prasyarat_belum_lulus_batch()` di [app/services/krs_queries.py](file:///home/zainun/git/istn/sevima-mini/app/services/krs_queries.py).
+     - Menambahkan `CheckConstraint("nilai IS NULL OR nilai IN ('A', 'B', 'C', 'D', 'E')", name="ck_krs_detail_nilai")`, covering index `ix_krs_detail_krs_mk_nilai (krs_id, kode_mk, nilai)`, dan menghapus indeks prefix kiri redundan (`ix_krs_nim`, `ix_krs_detail_krs_id`) pada [app/models/krs.py](file:///home/zainun/git/istn/sevima-mini/app/models/krs.py) serta migrasi Alembic [app/alembic/versions/20261220_0004_optimize_krs_indexes_and_constraints.py](file:///home/zainun/git/istn/sevima-mini/app/alembic/versions/20261220_0004_optimize_krs_indexes_and_constraints.py).
+  4. **Penyempurnaan Collect-All, Enkapsulasi & Keamanan `build_chain()`** di [app/services/krs_validators.py](file:///home/zainun/git/istn/sevima-mini/app/services/krs_validators.py) & [app/services/krs_manager.py](file:///home/zainun/git/istn/sevima-mini/app/services/krs_manager.py):
+     - Antarmuka publik `check_single()`, `check_all()` (menangkap seluruh tabrakan jadwal sekaligus di `ConflictValidator`), hook polimorfik `prepare_batch()` (Open/Closed Principle untuk validator kustom bebas N+1), dan `is_krs_level = True` pada `SKSValidator` agar error SKS dilaporkan tepat sekali di level KRS.
+     - Validasi anti-duplikat instance dan reset `validators[-1]._next = None` di `build_chain()`.
+  5. **Validasi Path Parameter `semester`** di [app/routers/krs.py](file:///home/zainun/git/istn/sevima-mini/app/routers/krs.py) (`pattern=r"^\d{4}[12]$"`) dan handler error ramah di [app/main.py](file:///home/zainun/git/istn/sevima-mini/app/main.py).
+  6. **Verifikasi Menyeluruh:** Migrasi `20261220_0004` (`upgrade head → downgrade -1 → upgrade head`) sukses; suite tes KRS baru & eksisting ([tests/test_krs_validators.py](file:///home/zainun/git/istn/sevima-mini/tests/test_krs_validators.py), [tests/test_krs_manager.py](file:///home/zainun/git/istn/sevima-mini/tests/test_krs_manager.py), [tests/test_api_krs.py](file:///home/zainun/git/istn/sevima-mini/tests/test_api_krs.py)) **46 passed** dan seluruh suite PMB **68 passed** (**total 114/114 passed**).
+- **Keputusan Arsitektur Utama:**
+  1. **UPSERT-Before-Lock Pattern untuk InnoDB:** Menyamakan pola anti-deadlock modul KRS dengan `generate_nim()` (ADR-004) agar baris KRS selalu ada sebelum `SELECT ... FOR UPDATE` sehingga Gap-Lock Deadlock 1213 tereliminasi di produksi MySQL.
+  2. **Polymorphic Batch & Level-Aware Collect-All (`prepare_batch`, `check_all`, `is_krs_level`):** Menghilangkan pelanggaran enkapsulasi (`_check`) dan hardcoding `isinstance` di `KRSManager`, sekaligus menghasilkan laporan validasi yang akurat (tanpa duplikasi error SKS per-MK dan tanpa kehilangan bentrok jadwal ke-2).
+- **Commit terkait:** `bf3f561` - `fix(krs): eliminate gap-lock deadlock, harden constraints, indexes, collect-all mode, and path validation [AI-Assisted]`
+
+### Refleksi (Observe - Plan - Act - Reflect)
+- **Observe:** Audit kritis secara sistematis mengungkap celah produksi yang tidak terlihat saat uji fungsional dasar di SQLite: Gap-Lock Deadlock 1213 MySQL saat KRS pertama dibuat bersamaan, blind masking FK error sebagai duplikat MK, lolosnya KRS historis berstatus `draft` pada cek prasyarat, duplikasi error SKS $N$ kali di `validate_krs()`, serta ketiadaan validasi regex `semester` pada path parameter.
+- **Plan:** Memperbaiki seluruh temuan berurut dari risiko tertinggi: atomic UPSERT + retry deadlock, inspeksi spesifik `IntegrityError`, filter `status='approved'` + CHECK constraint `nilai` + migrasi indeks covering `20261220_0004`, metode polimorfik `prepare_batch`/`check_all`/`is_krs_level`, validasi `Path` semester, serta tes regresi lengkap.
+- **Act:** Menerapkan seluruh perbaikan pada 6 berkas aplikasi + 1 migrasi Alembic baru + 3 berkas tes (termasuk `tests/test_api_krs.py`), memverifikasi siklus migrasi `upgrade/downgrade/upgrade`, dan menjalankan seluruh 114 tes pytest lintas modul PMB & KRS (100% lulus).
+- **Reflect:** Memisahkan fase *review-only audit* sebelum *fix* memungkinkan identifikasi kelemahan konkurensi dan desain OOP secara mendalam; seluruh 114 tes hijau mengonfirmasi modul KRS kini kokoh baik untuk SQLite pengembangan maupun MySQL InnoDB produksi.
+
+
 
 
 

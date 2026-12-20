@@ -1407,4 +1407,62 @@
 - **Act:** Menerapkan perubahan pada 6 berkas, menjalankan uji urutan impor terisolasi, pemeriksaan AST, verifikasi polimorfisme handler, serta menjalankan `tests/test_krs_manager.py`, `tests/test_api_krs.py` (21 passed), dan seluruh suite pytest (114 passed).
 - **Reflect:** Memindahkan pemetaan status HTTP ke atribut `status_code` pada domain exception + satu handler global menghilangkan boilerplate `try/except` dan `isinstance` berantai di router secara bersih, sembari menjaga lapisan service 100% terisolasi dari FastAPI.
 
+---
+
+### Prompt #3 (versi: V3 - Implementasi Workflow `submit_krs`, `approve_krs`, `revise_krs` & Optimistic Locking pada `KRSManager`)
+- **Tanggal / alat AI:** 20 Desember 2026 / Antigravity (Gemini)
+- **Tujuan:** Melengkapi `KRSManager` di `app/services/krs_manager.py` dengan metode workflow `submit_krs`, `approve_krs`, dan `revise_krs`, memperbarui `add_course`/`remove_course` agar menaikkan `krs.version` via `diubah_pada` serta menangani `StaleDataError` → `KRSLockError`, menegakkan otorisasi dua lapis (peran + kepemilikan) dan transaksi tunggal atomik (status + `KRSLog` + `Notifikasi`), tanpa assignment `krs.status = ...` di luar `krs.transition(...)`.
+- **Prompt:**
+  ```text
+  Konteks:
+  Melanjutkan `app/services/krs_manager.py` pada proyek SEVIMA Mini dengan model `KRS` (sudah punya `cek_transisi`, `transition`, `version`, `diubah_pada`, `submitted_at`, `approved_at`, `catatan_revisi`), `KRSLog`, `Notifikasi`, dan hierarki exception (`KRSError`, `TransitionError`, `KRSLockError`, `ForbiddenError`).
+
+  Tugas:
+  Perbarui `KRSManager` di `app/services/krs_manager.py`:
+  1. Perbarui `add_course` dan `remove_course`:
+     - Gunakan `KRSLockError` saat status bukan `DRAFT`/`REVISION` (pesan bahasa Indonesia yang menjelaskan apa yang salah dan apa yang harus dilakukan).
+     - Sentuh `krs.diubah_pada = datetime.now(timezone.utc)` setiap kali baris `krs_detail` ditambah atau dihapus, supaya SQLAlchemy menaikkan `krs.version` (mencegah layar basi saat dosen membuka halaman KRS).
+     - Tangkap `StaleDataError` dari SQLAlchemy -> rollback -> lempar `KRSLockError("KRS berubah oleh transaksi lain; silakan muat ulang dan coba lagi.")`.
+  2. Tambahkan `submit_krs(self, nim: str, semester: str, requester_nim: str | None = None) -> KRS`:
+     - Lapis kepemilikan: jika `requester_nim` diberikan dan `requester_nim != nim` -> raise `ForbiddenError`.
+     - Ambil dan kunci baris KRS memakai `_krs_terkunci` (`with_for_update`), periksa status SETELAH kunci didapat.
+     - Panggil `krs.cek_transisi(KRSStatus.SUBMITTED, "mahasiswa")` LEBIH DULU sebelum validasi mahal.
+     - Tolak KRS kosong (`len(krs.details) == 0`) dengan `KRSValidationError` yang jelas.
+     - Jalankan `validate_krs` (mode collect-all); jika ada error, lempar `KRSValidationError` yang memuat SEMUA kesalahan sekaligus.
+     - Jalankan `krs.transition(KRSStatus.SUBMITTED, "mahasiswa")`, catat `krs.submitted_at = datetime.now(timezone.utc)`, `krs.diubah_pada`, tambahkan baris `KRSLog`, lalu `commit()` SEKALI di akhir.
+  3. Tambahkan `approve_krs(self, nim: str, semester: str, dosen_pa_id: str, version: int) -> KRS`:
+     - Kunci baris KRS (`with_for_update`) dalam blok `try ... except Exception: self.db.rollback(); raise`.
+     - Cek kepemilikan (Lapis 2): `krs.dosen_pa` harus terisi dan sama dengan `dosen_pa_id`; jika tidak -> raise `ForbiddenError("Anda bukan dosen PA mahasiswa ini; hanya dosen PA yang terdaftar yang dapat menyetujui KRS.")`.
+     - Cek versi optimis: jika `krs.version != version` -> raise `KRSLockError("KRS telah berubah sejak halaman dibuka; silakan muat ulang sebelum menyetujui.")`.
+     - Panggil `krs.transition(KRSStatus.APPROVED, "dosen_pa")` (Lapis 1: peran + status).
+     - Catat `krs.approved_at = datetime.now(timezone.utc)` dan `krs.diubah_pada`.
+     - Tambahkan baris `KRSLog(krs_id=krs.id, aksi="approve", oleh=dosen_pa_id)` dan baris `Notifikasi(nim=nim, pesan=...)` (JANGAN mengirim email di dalam transaksi).
+     - `commit()` SEKALI di akhir. Jika terjadi error apa pun (termasuk `ForbiddenError` atau gagal simpan log), lakukan `rollback()` dan lempar ulang error (tangkap `StaleDataError` -> `KRSLockError`).
+  4. Tambahkan `revise_krs(self, nim: str, semester: str, dosen_pa_id: str, catatan: str, version: int | None = None) -> KRS`:
+     - Mirip `approve_krs`: kunci KRS -> cek kepemilikan `dosen_pa_id` (403) -> cek `version` jika diberikan (409) -> pastikan `catatan` tidak kosong/whitespace (400) -> `krs.transition(KRSStatus.REVISION, "dosen_pa")` -> simpan `krs.catatan_revisi`, `krs.diubah_pada`, `KRSLog`, dan `Notifikasi` -> commit sekali di akhir + rollback jika gagal.
+  5. Larangan keras: TIDAK BOLEH ada `krs.status = ...` di mana pun di `KRSManager`; semua perubahan status wajib lewat `krs.transition(...)`.
+
+  Di akhir, jelaskan singkat: apa yang terjadi jika (a) dosen lain menekan approve, (b) mahasiswa submit dua kali, dan (c) penyimpanan `KRSLog` gagal di tengah transaksi.
+  ```
+- **Output ringkas:**
+  1. Pembaruan [app/services/krs_exceptions.py](file:///home/zainun/git/istn/sevima-mini/app/services/krs_exceptions.py): menjadikan `KRSStatusError = KRSLockError` (alias kompatibel `status_code=409`) agar `KRSLockError` yang dilempar `KRSManager` tetap 100% kompatibel dengan seluruh tes Minggu 5 yang menangkap `KRSStatusError`.
+  2. Pembaruan [app/services/krs_manager.py](file:///home/zainun/git/istn/sevima-mini/app/services/krs_manager.py):
+     - `add_course()` & `remove_course()`: memakai `KRSLockError` dengan pesan kontekstual per status, menyentuh `krs.diubah_pada` (+ `flag_modified`) agar `krs.version` naik deterministik di setiap mutasi detail, dan menerjemahkan `StaleDataError` → `KRSLockError`.
+     - `submit_krs()`: validasi kepemilikan `requester_nim`, lock KRS via `_krs_terkunci`, fail-fast `krs.cek_transisi()` sebelum `validate_krs()` mode collect-all (dengan `current_read=True` saat dipanggil dari `submit_krs`), penolakan KRS kosong, mutasi via `krs.transition()`, catat `submitted_at`, `diubah_pada`, dan `KRSLog(aksi="submit")`, lalu `commit()` tunggal.
+     - `approve_krs()`: lock KRS → cek kepemilikan `dosen_pa_id` (`ForbiddenError` 403) → cek `version` (`KRSLockError` 409) → `krs.transition(KRSStatus.APPROVED, "dosen_pa")` → `approved_at`, `diubah_pada`, `KRSLog`, dan `Notifikasi` → `commit()` tunggal + `rollback()` penuh saat gagal.
+     - `revise_krs()`: lock KRS → cek kepemilikan `dosen_pa_id` (403) → cek `version` opsional (409) → validasi `catatan` non-kosong (400) → `krs.transition(KRSStatus.REVISION, "dosen_pa")` → `catatan_revisi`, `diubah_pada`, `KRSLog`, dan `Notifikasi` → `commit()` tunggal + `rollback()` penuh saat gagal.
+  3. Pembaruan tes arsitektur pada [tests/test_krs_manager.py](file:///home/zainun/git/istn/sevima-mini/tests/test_krs_manager.py) (`test_krs_manager_bebas_fastapi_dan_tidak_ubah_status_langsung`) yang memverifikasi via AST bahwa `app/services/krs_manager.py` bebas FastAPI/`HTTPException` dan tidak memiliki satu pun assignment langsung ke `.status`.
+  4. **Verifikasi:** 15 skenario workflow end-to-end (termasuk kenaikan `version`, `StaleDataError`, *fail-fast* submit ganda, dosen salah, versi basi, catatan kosong, dan simulasi kegagalan simpan `KRSLog` yang melakukan rollback atomik) lulus 100%, serta seluruh **114/114 tes pytest** lulus.
+- **Keputusan Arsitektur Utama:**
+  1. **Touch `diubah_pada` + `flag_modified` pada Mutasi Anak (`krs_detail`):** Karena penambahan/penghapusan baris `krs_detail` tidak otomatis menandai objek induk `KRS` sebagai dirty di SQLAlchemy, pembaruan eksplisit `krs.diubah_pada` (+ `flag_modified`) memastikan `krs.version` selalu bertambah sehingga dosen PA dengan tampilan basi terdeteksi saat menekan approve.
+  2. **Alias `KRSStatusError = KRSLockError`:** Menjaga backward compatibility penuh dengan tes Minggu 5 sekaligus konsisten melempar `KRSLockError` di seluruh lapisan service Minggu 6.
+- **Commit terkait:** `f1a0016` - `feat(krs): implement submit_krs, approve_krs, revise_krs workflow and optimistic locking in KRSManager [AI-Assisted]`
+
+### Refleksi (Observe - Plan - Act - Reflect)
+- **Observe:** Saat `KRSStatusError` dijadikan subclass dari `KRSLockError`, melempar `KRSLockError` dari `KRSManager` akan mematahkan tes Minggu 5 yang memakai `pytest.raises(KRSStatusError)`; selain itu, `krs_detail` yang berubah tanpa menyentuh kolom `krs` tidak akan memicu `version_id_col` pada tabel `krs`.
+- **Plan:** Mengubah `KRSStatusError` menjadi alias langsung `KRSLockError`, menambahkan helper `_sentuh_versi_krs()` dengan `flag_modified`, menerapkan transaksi tunggal untuk `submit_krs`/`approve_krs`/`revise_krs` dengan `krs.transition()`, serta menambahkan cek AST anti-assignment `.status`.
+- **Act:** Mengimplementasikan perubahan pada `krs_exceptions.py`, `krs_manager.py`, dan tes arsitektur di `test_krs_manager.py`, lalu memverifikasi 15 skenario workflow + 114/114 tes pytest.
+- **Reflect:** Menggabungkan *pessimistic row locking* (`SELECT ... FOR UPDATE`), *optimistic version check* (`version_id_col` + parameter `version`), dan transaksi tunggal atomik (status + log + notifikasi tanpa I/O eksternal) melindungi workflow persetujuan KRS dari *race condition*, *stale approval*, dan data audit parsial.
+
+
 

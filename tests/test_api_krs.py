@@ -86,7 +86,8 @@ def test_krs_api_lifecycle_dan_translasi_status_http(client, db: Session, krs_se
 
     # 9. Status approved -> 409 Conflict
     krs = db.query(KRS).filter_by(nim=nim, semester="20251").first()
-    krs.status = KRSStatus.APPROVED
+    krs.transition(KRSStatus.SUBMITTED, "mahasiswa")
+    krs.transition(KRSStatus.APPROVED, "dosen_pa")
     db.commit()
     res_409 = client.post("/api/krs/courses", json={"nim": nim, "semester": "20251", "kode_mk": "IF103"})
     assert res_409.status_code == 409

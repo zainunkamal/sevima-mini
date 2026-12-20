@@ -310,7 +310,7 @@ def submit_krs(
             "content": {
                 "application/json": {
                     "example": {
-                        "detail": "Data pendaftaran yang dikirimkan tidak valid",
+                        "detail": "Data permintaan yang dikirimkan tidak valid",
                         "errors": ["version: Input should be greater than or equal to 1"],
                     }
                 }

@@ -565,3 +565,128 @@ def test_api_add_dan_remove_course_saat_submitted_atau_approved_return_409(
     # Assert
     assert res_add.status_code == 409
     assert res_del.status_code == 409
+
+
+# ==============================================================================
+# 4. Pengujian Regresi Audit (Guard Model, Real StaleDataError, Rollback Pasca-Flush)
+# ==============================================================================
+
+
+def test_model_krs_melarang_mutasi_status_langsung_di_luar_transition(
+    db: Session,
+    mahasiswa_budi: CalonMahasiswa,
+) -> None:
+    """Mutasi langsung `krs.status = ...` di luar `transition()` ditolak oleh guard model."""
+    # Arrange
+    krs = _buat_krs_draft(db, mahasiswa_budi.nim, dosen_pa="DOSEN001")
+
+    # Act & Assert
+    with pytest.raises(TransitionError, match="transition"):
+        krs.status = KRSStatus.APPROVED
+
+    assert krs.status == KRSStatus.DRAFT
+
+
+def test_stale_data_error_asli_dua_sesi_diterjemahkan_ke_krs_lock_error(
+    db: Session,
+    skala_nilai,
+    mahasiswa_budi: CalonMahasiswa,
+    katalog_mk: dict[str, MataKuliah],
+) -> None:
+    """Konflik versi optimis nyata (`StaleDataError` dari `version_id_col`) diterjemahkan ke KRSLockError (409)."""
+    # Arrange: buat KRS draft, lalu buka sesi kedua terhadap engine yang sama
+    from sqlalchemy.orm import sessionmaker
+
+    krs = _buat_krs_draft(db, mahasiswa_budi.nim, dosen_pa="DOSEN001")
+    SessionFactory = sessionmaker(autocommit=False, autoflush=False, bind=db.get_bind())
+    sesi_lain = SessionFactory()
+
+    try:
+        manager = KRSManager(db)
+        orig_krs_terkunci = manager._krs_terkunci
+
+        def kunci_lalu_ubah_di_sesi_lain(nim: str, semester: str, *, create_if_missing: bool = True):
+            # Sesi utama membaca krs (version=1), lalu sesi lain lebih dulu commit menaikkan version -> 2
+            krs_utama = orig_krs_terkunci(nim, semester, create_if_missing=create_if_missing)
+            krs_sesi_lain = sesi_lain.get(KRS, krs_utama.id)
+            assert krs_sesi_lain is not None
+            krs_sesi_lain.dosen_pa = "DOSEN002"
+            sesi_lain.commit()
+            return krs_utama
+
+        # Act & Assert: saat sesi utama commit add_course, SQLAlchemy memicu StaleDataError asli -> KRSLockError (409)
+        with patch.object(manager, "_krs_terkunci", side_effect=kunci_lalu_ubah_di_sesi_lain):
+            with pytest.raises(KRSLockError, match="KRS berubah oleh transaksi lain") as exc_info:
+                manager.add_course(mahasiswa_budi.nim, krs.semester, "IF101")
+
+        assert exc_info.value.status_code == 409
+        db.expire_all()
+        assert (
+            db.scalar(
+                select(func.count(KRSLog.id)).where(KRSLog.krs_id == krs.id)
+            )
+            == 0
+        )
+    finally:
+        sesi_lain.close()
+
+
+def test_approve_krs_rollback_atomik_saat_flush_setelah_update_krs_gagal(
+    db: Session,
+    skala_nilai,
+    mahasiswa_budi: CalonMahasiswa,
+    katalog_mk: dict[str, MataKuliah],
+) -> None:
+    """Kegagalan SQL pada saat flush/commit SETELAH UPDATE krs tetap membatalkan seluruh transaksi secara atomik."""
+    # Arrange
+    from sqlalchemy import event
+
+    krs = _buat_krs_draft(db, mahasiswa_budi.nim, dosen_pa="DOSEN001")
+    manager = KRSManager(db)
+    manager.add_course(mahasiswa_budi.nim, krs.semester, "IF101")
+    submitted = manager.submit_krs(mahasiswa_budi.nim, krs.semester, requester_nim=mahasiswa_budi.nim)
+    version_sebelum = submitted.version
+
+    engine = db.get_bind()
+
+    def gagal_saat_insert_krs_log(conn, cursor, statement, parameters, context, executemany):
+        if "INSERT INTO krs_log" in statement:
+            raise RuntimeError("Simulasi kegagalan DB tepat saat INSERT krs_log pasca UPDATE krs")
+
+    event.listen(engine, "before_cursor_execute", gagal_saat_insert_krs_log)
+    try:
+        # Act & Assert
+        with pytest.raises(RuntimeError, match="Simulasi kegagalan DB"):
+            manager.approve_krs(
+                nim=mahasiswa_budi.nim,
+                semester=krs.semester,
+                dosen_pa_id="DOSEN001",
+                version=version_sebelum,
+            )
+    finally:
+        event.remove(engine, "before_cursor_execute", gagal_saat_insert_krs_log)
+
+    # Assert: rollback membatalkan UPDATE krs yang sudah sempat dieksekusi di SQL engine
+    db.expire_all()
+    krs_db = db.get(KRS, krs.id)
+    assert krs_db is not None
+    assert krs_db.status == KRSStatus.SUBMITTED
+    assert krs_db.approved_at is None
+    assert krs_db.version == version_sebelum
+    assert (
+        db.scalar(
+            select(func.count(KRSLog.id)).where(
+                KRSLog.krs_id == krs.id,
+                KRSLog.aksi == "approve",
+            )
+        )
+        == 0
+    )
+    assert (
+        db.scalar(
+            select(func.count(Notifikasi.id)).where(
+                Notifikasi.nim == mahasiswa_budi.nim
+            )
+        )
+        == 0
+    )

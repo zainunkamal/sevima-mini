@@ -20,7 +20,7 @@ from sqlalchemy import (
     func,
     text,
 )
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.orm import Mapped, mapped_column, relationship, validates
 
 from app.database import Base
 from app.services.krs_exceptions import TransitionError
@@ -215,6 +215,16 @@ class KRS(Base):
         "version_id_col": version,
     }
 
+    @validates("status")
+    def _guard_status_mutation(self, _key: str, value: KRSStatus) -> KRSStatus:
+        """Mencegah mutasi langsung `krs.status = ...` di luar method `transition()`."""
+        if "status" in self.__dict__ and not getattr(self, "_in_transition", False):
+            raise TransitionError(
+                "Status KRS tidak boleh diubah secara langsung; "
+                "gunakan method `krs.transition(target, aktor)`."
+            )
+        return value
+
     def cek_transisi(self, target: KRSStatus, aktor: str) -> None:
         """Memeriksa apakah transisi dari status saat ini ke `target` diizinkan untuk `aktor`."""
         diizinkan = TRANSISI.get((self.status, aktor), frozenset())
@@ -235,7 +245,11 @@ class KRS(Base):
     def transition(self, target: KRSStatus, aktor: str) -> None:
         """Menjalankan transisi status KRS secara terkontrol (satu-satunya pengubah `status`)."""
         self.cek_transisi(target, aktor)
-        self.status = target
+        self._in_transition = True
+        try:
+            self.status = target
+        finally:
+            self._in_transition = False
 
     def __repr__(self) -> str:
         return (

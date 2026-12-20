@@ -379,7 +379,7 @@ def test_remove_course_error_jika_krs_atau_mk_tidak_ada_atau_status_terkunci(
 
     # Act & Assert 3: Status berubah menjadi submitted -> KRSStatusError
     krs = db.scalar(select(KRS).where(KRS.nim == mahasiswa_budi.nim, KRS.semester == "20251"))
-    krs.status = KRSStatus.SUBMITTED
+    krs.transition(KRSStatus.SUBMITTED, "mahasiswa")
     db.commit()
     with pytest.raises(KRSStatusError):
         manager.remove_course(mahasiswa_budi.nim, "20251", "IF101")

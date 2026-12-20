@@ -10,6 +10,7 @@ Pola transaksi mengikuti standar Minggu 4–6:
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 import time
 from datetime import datetime, timezone
 from typing import Callable, TypeVar
@@ -55,6 +56,14 @@ LOCK_RETRY_BASE_DELAY_SEC: float = 0.05
 
 T = TypeVar("T")
 
+# ContextVar thread-safe & coroutine-safe agar submit_krs dapat meneruskan daftar MK
+# hasil current-read (FOR UPDATE) ke validate_krs() tanpa state mutable di instance
+# dan tanpa query ulang ke DB pada transaksi yang sama.
+_PRELOADED_SUBMIT_COURSES: ContextVar[list[MataKuliah] | None] = ContextVar(
+    "_PRELOADED_SUBMIT_COURSES",
+    default=None,
+)
+
 __all__ = [
     "KRSError",
     "KRSValidationError",
@@ -84,7 +93,6 @@ class KRSManager:
             else create_default_krs_validators()
         )
         self._chain: Validator = build_chain(self._validators)
-        self._use_current_read_on_validate: bool = False
 
     @staticmethod
     def _is_transient_lock_error(exc: OperationalError) -> bool:
@@ -288,10 +296,10 @@ class KRSManager:
         return list(self.db.scalars(stmt).all())
 
     def _add_course_once(self, nim: str, semester: str, kode_mk: str) -> KRSDetail:
-        krs = self._krs_terkunci(nim, semester, create_if_missing=True)
         new_course: MataKuliah | None = None
 
         try:
+            krs = self._krs_terkunci(nim, semester, create_if_missing=True)
             self._pastikan_status_dapat_diubah(krs)
 
             new_course = self.db.get(MataKuliah, kode_mk)
@@ -361,16 +369,19 @@ class KRSManager:
         )
 
     def _remove_course_once(self, nim: str, semester: str, kode_mk: str) -> None:
-        krs = self._krs_terkunci(nim, semester, create_if_missing=False)
-
         try:
+            krs = self._krs_terkunci(nim, semester, create_if_missing=False)
             self._pastikan_status_dapat_diubah(krs)
 
+            # Locking read (FOR UPDATE) agar di MySQL InnoDB REPEATABLE READ selalu membaca
+            # baris krs_detail committed terbaru (menghindari stale MVCC snapshot).
             detail = self.db.scalar(
-                select(KRSDetail).where(
+                select(KRSDetail)
+                .where(
                     KRSDetail.krs_id == krs.id,
                     KRSDetail.kode_mk == kode_mk,
                 )
+                .with_for_update()
             )
             if detail is None:
                 raise CourseNotFoundError(
@@ -415,12 +426,13 @@ class KRSManager:
                     "Tambahkan minimal satu mata kuliah sebelum mengajukan KRS."
                 )
 
-            # 4. Jalankan validate_krs (mode collect-all) dan kumpulkan SEMUA kesalahan
-            self._use_current_read_on_validate = True
+            # 4. Jalankan validate_krs (mode collect-all) memakai daftar MK hasil current-read
+            #    via ContextVar (thread-safe, bebas stale snapshot, dan tanpa query ulang).
+            token = _PRELOADED_SUBMIT_COURSES.set(existing_courses)
             try:
                 errors = self.validate_krs(nim, semester)
             finally:
-                self._use_current_read_on_validate = False
+                _PRELOADED_SUBMIT_COURSES.reset(token)
 
             if errors:
                 ringkasan = "; ".join(
@@ -490,13 +502,16 @@ class KRSManager:
                     "yang dapat menyetujui KRS."
                 )
 
-            # 3. Penguncian optimis: pastikan versi belum berubah sejak halaman dibuka
+            # 3. Lapis 1 (Peran + Status): periksa legalitas transisi sebelum cek versi
+            krs.cek_transisi(KRSStatus.APPROVED, "dosen_pa")
+
+            # 4. Penguncian optimis: pastikan versi belum berubah sejak halaman dibuka
             if krs.version != version:
                 raise KRSLockError(
                     "KRS telah berubah sejak halaman dibuka; silakan muat ulang sebelum menyetujui."
                 )
 
-            # 4. Lapis 1 (Peran + Status): transisi wajib melalui krs.transition(...)
+            # 5. Eksekusi transisi wajib melalui krs.transition(...)
             now = datetime.now(timezone.utc)
             krs.transition(KRSStatus.APPROVED, "dosen_pa")
             krs.approved_at = now
@@ -562,20 +577,23 @@ class KRSManager:
                     "yang dapat meminta revisi KRS."
                 )
 
-            # 3. Penguncian optimis: cek versi jika diberikan (409)
+            # 3. Lapis 1 (Peran + Status): periksa legalitas transisi sebelum cek versi
+            krs.cek_transisi(KRSStatus.REVISION, "dosen_pa")
+
+            # 4. Penguncian optimis: cek versi jika diberikan (409)
             if version is not None and krs.version != version:
                 raise KRSLockError(
                     "KRS telah berubah sejak halaman dibuka; silakan muat ulang sebelum meminta revisi."
                 )
 
-            # 4. Validasi catatan revisi tidak boleh kosong/whitespace (400)
+            # 5. Validasi catatan revisi tidak boleh kosong/whitespace (400)
             catatan_bersih = catatan.strip() if isinstance(catatan, str) else ""
             if not catatan_bersih:
                 raise KRSValidationError(
                     "Catatan revisi wajib diisi dan tidak boleh kosong."
                 )
 
-            # 5. Lapis 1 (Peran + Status): transisi wajib melalui krs.transition(...)
+            # 6. Eksekusi transisi wajib melalui krs.transition(...)
             now = datetime.now(timezone.utc)
             krs.transition(KRSStatus.REVISION, "dosen_pa")
             krs.catatan_revisi = catatan_bersih
@@ -632,20 +650,22 @@ class KRSManager:
         - Aturan agregat tingkat KRS (``is_krs_level=True``, mis. ``SKSValidator``) dievaluasi
           sekali agar tidak menimbulkan error duplikat sebanyak jumlah mata kuliah.
         """
-        self._pastikan_mahasiswa_ber_nim(nim)
+        preloaded_courses = _PRELOADED_SUBMIT_COURSES.get()
+        if preloaded_courses is not None:
+            courses = preloaded_courses
+        else:
+            self._pastikan_mahasiswa_ber_nim(nim)
 
-        krs = self.db.scalar(
-            select(KRS).where(KRS.nim == nim, KRS.semester == semester)
-        )
-        if krs is None:
-            raise KRSNotFoundError(
-                f"KRS untuk NIM '{nim}' pada semester '{semester}' tidak ditemukan."
+            krs = self.db.scalar(
+                select(KRS).where(KRS.nim == nim, KRS.semester == semester)
             )
+            if krs is None:
+                raise KRSNotFoundError(
+                    f"KRS untuk NIM '{nim}' pada semester '{semester}' tidak ditemukan."
+                )
 
-        courses = self._ambil_mk_dalam_krs(
-            krs.id,
-            current_read=self._use_current_read_on_validate,
-        )
+            courses = self._ambil_mk_dalam_krs(krs.id)
+
         if not courses:
             return []
 

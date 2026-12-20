@@ -60,9 +60,9 @@ class SubmitKRSRequest(BaseModel):
         max_length=20,
         description=(
             "NIM pemohon untuk simulasi pemeriksaan kepemilikan sementara "
-            "sebelum modul autentikasi/login aktif (opsional)."
+            "sebelum modul autentikasi/login aktif (opsional; kosongkan / null jika tidak disimulasikan)."
         ),
-        examples=["20240010001"],
+        examples=[None],
     )
 
     @field_validator("requester_nim", mode="before")
@@ -79,9 +79,9 @@ class ApproveKRSRequest(BaseModel):
     dosen_pa_id: str = Field(
         ...,
         min_length=1,
-        max_length=50,
+        max_length=20,
         description="ID/kode dosen PA yang terdaftar pada KRS mahasiswa",
-        examples=["DOSEN01"],
+        examples=["DOSEN001"],
     )
     version: int = Field(
         ...,
@@ -104,9 +104,9 @@ class ReviseKRSRequest(BaseModel):
     dosen_pa_id: str = Field(
         ...,
         min_length=1,
-        max_length=50,
+        max_length=20,
         description="ID/kode dosen PA yang terdaftar pada KRS mahasiswa",
-        examples=["DOSEN01"],
+        examples=["DOSEN001"],
     )
     catatan: str = Field(
         ...,

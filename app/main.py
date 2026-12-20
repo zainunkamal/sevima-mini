@@ -44,10 +44,16 @@ async def validation_exception_handler(
 
         friendly_errors.append(f"{field_name}: {msg}")
 
+    detail_msg = (
+        "Data pendaftaran yang dikirimkan tidak valid"
+        if request.url.path.startswith("/api/pmb")
+        else "Data permintaan yang dikirimkan tidak valid"
+    )
+
     return JSONResponse(
         status_code=status.HTTP_400_BAD_REQUEST,
         content={
-            "detail": "Data pendaftaran yang dikirimkan tidak valid",
+            "detail": detail_msg,
             "errors": friendly_errors,
         },
     )

@@ -17,11 +17,14 @@ from app.schemas.krs import (
     ApproveKRSRequest,
     KRSDetailOut,
     KRSOut,
+    KRSRecommendationOut,
     KRSValidationReportOut,
+    RecommendKRSRequest,
     ReviseKRSRequest,
     SubmitKRSRequest,
 )
 from app.services.krs_manager import KRSManager
+from app.services.krs_recommender import KRSRecommender
 
 router = APIRouter(prefix="/api/krs", tags=["Kartu Rencana Studi (KRS)"])
 
@@ -462,4 +465,80 @@ def revise_krs(
         dosen_pa_id=payload.dosen_pa_id,
         catatan=payload.catatan,
         version=payload.version,
+    )
+
+
+@router.post(
+    "/{nim}/{semester}/recommend",
+    response_model=KRSRecommendationOut,
+    status_code=status.HTTP_200_OK,
+    summary="Rekomendasi Kombinasi KRS Optimal (Backtracking CSP)",
+    description=(
+        "Menghitung kombinasi mata kuliah KRS optimal menggunakan solver backtracking CSP.\n\n"
+        "- Memprioritaskan mata kuliah `wajib` di atas `pilihan`.\n"
+        "- Menegakkan seluruh constraint: tidak bentrok (irisan interval `<`), total SKS <= 24, "
+        "dan prasyarat terpenuhi (`prasyarat_belum_lulus`).\n"
+        "- Setiap hasil rekomendasi WAJIB diverifikasi oleh `KRSManager.validate_krs` "
+        "(validator tetap pengambil keputusan akhir) sebelum dikembalikan maupun diterapkan "
+        "jika `terapkan=true`."
+    ),
+    responses={
+        400: {
+            "description": (
+                "Daftar mata kuliah wajib & pilihan sama-sama kosong, format semester tidak valid, "
+                "atau hasil rekomendasi ditolak oleh KRSManager.validate_krs"
+            ),
+            "content": {
+                "application/json": {
+                    "example": {
+                        "detail": "Data permintaan yang dikirimkan tidak valid",
+                        "errors": [
+                            "input: Daftar mata kuliah wajib atau pilihan tidak boleh keduanya kosong"
+                        ],
+                    }
+                }
+            },
+        },
+        404: {
+            "description": "Mahasiswa (NIM) tidak ditemukan atau belum memiliki NIM",
+            "content": {
+                "application/json": {
+                    "example": {
+                        "detail": "Mahasiswa dengan NIM '20260019999' tidak ditemukan atau belum memiliki NIM."
+                    }
+                }
+            },
+        },
+        409: {
+            "description": (
+                "Gagal menerapkan rekomendasi (`terapkan=true`) karena KRS sudah berstatus "
+                "`submitted`/`approved` atau terjadi konflik versi"
+            ),
+            "content": {
+                "application/json": {
+                    "example": {
+                        "detail": (
+                            "KRS berstatus 'submitted' sedang menunggu persetujuan dosen PA "
+                            "sehingga tidak dapat diubah; minta dosen PA mengembalikan KRS ke "
+                            "status 'revision' terlebih dahulu jika ingin mengubah mata kuliah."
+                        )
+                    }
+                }
+            },
+        },
+    },
+)
+def recommend_krs(
+    nim: NimPath,
+    semester: SemesterPath,
+    payload: RecommendKRSRequest,
+    db: Session = Depends(get_db),
+) -> KRSRecommendationOut:
+    """Mendelegasikan rekomendasi kombinasi KRS ke KRSRecommender.recommend()."""
+    return KRSRecommender(db).recommend(
+        nim=nim,
+        semester=semester,
+        wajib=payload.wajib,
+        pilihan=payload.pilihan,
+        terapkan=payload.terapkan,
     )

@@ -22,6 +22,13 @@ _KRS_MANAGER_EXPORTS = {
     "KRSManager",
 }
 
+_KRS_RECOMMENDER_EXPORTS = {
+    "KRSRecommender",
+    "KRSRecommendationResult",
+    "RecommendedCourse",
+    "RejectedCourse",
+}
+
 _KRS_QUERIES_EXPORTS = {
     "PRASYARAT_BELUM_LULUS_SQL",
     "prasyarat_belum_lulus",
@@ -54,6 +61,10 @@ def __getattr__(name: str):
         from app.services import krs_manager
 
         return getattr(krs_manager, name)
+    if name in _KRS_RECOMMENDER_EXPORTS:
+        from app.services import krs_recommender
+
+        return getattr(krs_recommender, name)
     if name in _KRS_QUERIES_EXPORTS:
         from app.services import krs_queries
 
@@ -85,6 +96,10 @@ __all__ = [
     "KRSLockError",
     "KRSStatusError",
     "KRSManager",
+    "KRSRecommender",
+    "KRSRecommendationResult",
+    "RecommendedCourse",
+    "RejectedCourse",
     "MAX_SKS",
     "ValidationResult",
     "KRSContext",

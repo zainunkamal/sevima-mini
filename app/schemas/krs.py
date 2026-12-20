@@ -2,9 +2,9 @@
 
 from datetime import datetime, time
 import re
-from typing import Optional
+from typing import Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
 
 from app.models.krs import KRSStatus
 
@@ -200,3 +200,80 @@ class KRSValidationReportOut(BaseModel):
     valid: bool
     total_errors: int
     errors: list[KRSValidationIssueOut] = Field(default_factory=list)
+
+
+class RecommendKRSRequest(BaseModel):
+    """Payload request rekomendasi kombinasi mata kuliah KRS berbasis backtracking CSP."""
+
+    wajib: list[str] = Field(
+        default_factory=list,
+        description="Daftar kode mata kuliah wajib (diprioritaskan di atas pilihan)",
+        examples=[["IF101", "MT101"]],
+    )
+    pilihan: list[str] = Field(
+        default_factory=list,
+        description="Daftar kode mata kuliah pilihan",
+        examples=[["IF102", "IF103", "IF202"]],
+    )
+    terapkan: bool = Field(
+        default=False,
+        description=(
+            "Jika true, rekomendasi yang lolos KRSManager.validate_krs langsung diterapkan "
+            "ke KRS mahasiswa (hanya saat status draft/revision)."
+        ),
+        examples=[False],
+    )
+
+    @field_validator("wajib", "pilihan", mode="before")
+    @classmethod
+    def clean_course_codes(cls, value: list[str]) -> list[str]:
+        if isinstance(value, list):
+            return [item.strip() for item in value if isinstance(item, str) and item.strip()]
+        return value
+
+    @model_validator(mode="after")
+    def validate_not_both_empty(self) -> "RecommendKRSRequest":
+        if not self.wajib and not self.pilihan:
+            raise ValueError(
+                "Daftar mata kuliah wajib atau pilihan tidak boleh keduanya kosong"
+            )
+        return self
+
+
+class RecommendedCourseOut(BaseModel):
+    """Satu mata kuliah yang masuk kombinasi rekomendasi optimal."""
+
+    kode_mk: str
+    nama: str
+    sks: int
+    hari: int
+    jam_mulai: time
+    jam_selesai: time
+    kategori: Literal["wajib", "pilihan"]
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class RejectedCourseOut(BaseModel):
+    """Satu mata kuliah yang tidak dapat masuk rekomendasi beserta alasannya."""
+
+    kode_mk: str
+    nama: Optional[str] = None
+    kategori: Literal["wajib", "pilihan"]
+    alasan: str
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class KRSRecommendationOut(BaseModel):
+    """Output lengkap rekomendasi KRS optimal beserta total SKS dan daftar MK yang tidak masuk."""
+
+    nim: str
+    semester: str
+    terapkan: bool
+    lolos_validasi: bool
+    total_sks: int
+    rekomendasi: list[RecommendedCourseOut] = Field(default_factory=list)
+    ditolak: list[RejectedCourseOut] = Field(default_factory=list)
+
+    model_config = ConfigDict(from_attributes=True)

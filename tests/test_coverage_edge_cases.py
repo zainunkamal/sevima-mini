@@ -52,7 +52,8 @@ def test_seed_data_initial_insert_and_exception():
     # 1. Uji kondisi data belum ada (db.add terpanggil)
     with patch("app.seed.SessionLocal") as mock_session_local:
         mock_db = MagicMock()
-        mock_db.query.return_value.filter_by.return_value.first.return_value = None
+        mock_db.scalar.return_value = None
+        mock_db.get.return_value = None
         mock_session_local.return_value = mock_db
         seed_data()
         assert mock_db.add.called
@@ -61,9 +62,10 @@ def test_seed_data_initial_insert_and_exception():
     # 2. Uji kondisi exception saat seeding (db.rollback terpanggil)
     with patch("app.seed.SessionLocal") as mock_session_local:
         mock_db = MagicMock()
-        mock_db.query.side_effect = RuntimeError("DB error")
+        mock_db.scalar.side_effect = RuntimeError("DB error")
         mock_session_local.return_value = mock_db
-        seed_data()
+        with pytest.raises(RuntimeError, match="DB error"):
+            seed_data()
         assert mock_db.rollback.called
 
 

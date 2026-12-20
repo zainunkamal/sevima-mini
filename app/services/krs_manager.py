@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.models.krs import KRS, KRSDetail, KRSStatus, MataKuliah
 from app.models.pmb import CalonMahasiswa
@@ -184,8 +184,12 @@ class KRSManager:
             detail = KRSDetail(krs_id=krs.id, kode_mk=new_course.kode_mk)
             self.db.add(detail)
             self.db.commit()
-            self.db.refresh(detail)
-            return detail
+            loaded_detail = self.db.scalar(
+                select(KRSDetail)
+                .options(joinedload(KRSDetail.mata_kuliah))
+                .where(KRSDetail.id == detail.id)
+            )
+            return loaded_detail if loaded_detail is not None else detail
         except IntegrityError as exc:
             # Jaring pengaman database untuk UNIQUE (krs_id, kode_mk)
             self.db.rollback()
@@ -282,3 +286,19 @@ class KRSManager:
                     )
 
         return errors
+
+    def get_krs(self, nim: str, semester: str) -> KRS:
+        """Mengambil data KRS beserta seluruh detail dan mata kuliah secara eager (bebas N+1)."""
+        self._pastikan_mahasiswa_ber_nim(nim)
+
+        stmt = (
+            select(KRS)
+            .options(selectinload(KRS.details).joinedload(KRSDetail.mata_kuliah))
+            .where(KRS.nim == nim, KRS.semester == semester)
+        )
+        krs = self.db.scalar(stmt)
+        if krs is None:
+            raise KRSNotFoundError(
+                f"KRS untuk NIM '{nim}' pada semester '{semester}' tidak ditemukan."
+            )
+        return krs

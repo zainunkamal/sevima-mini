@@ -467,3 +467,29 @@ def test_validate_krs_mengembalikan_list_kosong_jika_semua_valid(
 
     # Assert
     assert errors == []
+
+
+def test_get_krs_mengembalikan_isi_dan_total_sks_bebas_n_plus_1(
+    db: Session,
+    skala_nilai,
+    mahasiswa_budi: CalonMahasiswa,
+    katalog_mk: dict[str, MataKuliah],
+) -> None:
+    """get_krs memuat details beserta mata_kuliah secara eager dan melempar KRSNotFoundError jika belum ada."""
+    # Arrange
+    manager = KRSManager(db)
+    with pytest.raises(KRSNotFoundError):
+        manager.get_krs(mahasiswa_budi.nim, "20251")
+
+    manager.add_course(mahasiswa_budi.nim, "20251", "IF101")  # 3 SKS
+    manager.add_course(mahasiswa_budi.nim, "20251", "MT202")  # 2 SKS
+
+    # Act
+    krs = manager.get_krs(mahasiswa_budi.nim, "20251")
+    total_sks = sum(d.mata_kuliah.sks for d in krs.details)
+
+    # Assert
+    assert krs.nim == mahasiswa_budi.nim
+    assert krs.semester == "20251"
+    assert len(krs.details) == 2
+    assert total_sks == 5

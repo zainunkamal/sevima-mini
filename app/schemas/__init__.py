@@ -1,3 +1,11 @@
+from app.schemas.krs import (
+    AddCourseRequest,
+    KRSDetailOut,
+    KRSOut,
+    KRSValidationIssueOut,
+    KRSValidationReportOut,
+    MataKuliahOut,
+)
 from app.schemas.pmb import (
     JalurStats,
     PMBStatsResponse,
@@ -14,4 +22,10 @@ __all__ = [
     "ProdiStats",
     "JalurStats",
     "PMBStatsResponse",
+    "AddCourseRequest",
+    "MataKuliahOut",
+    "KRSDetailOut",
+    "KRSOut",
+    "KRSValidationIssueOut",
+    "KRSValidationReportOut",
 ]

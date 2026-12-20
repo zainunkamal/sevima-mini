@@ -1359,3 +1359,52 @@
 - **Act:** Memperbarui `app/models/krs.py`, `app/models/__init__.py`, dan migrasi `20261220_0005`, memverifikasi ulang `upgrade`/`downgrade` SQLite berdata, DDL `--sql` MySQL, skenario `StaleDataError` + `TransitionError`, dan seluruh 114 tes pytest, lalu membuat commit.
 - **Reflect:** Menguji migrasi menggunakan data anak nyata (*populated DB*) dan meninjau SQL offline lintas dialek (`--sql` MySQL) berhasil menangkap potensi *silent data loss* dan error sintaks MySQL sebelum menyentuh lingkungan produksi.
 
+---
+
+### Prompt #2 (versi: V2 - Hierarki Domain Exception Polimorfik KRS, Global Exception Handler & Penyederhanaan Router)
+- **Tanggal / alat AI:** 20 Desember 2026 / Antigravity (Gemini)
+- **Tujuan:** Memisahkan hierarki domain exception KRS ke modul bersih `app/services/krs_exceptions.py` dengan atribut polimorfik `status_code` (`400`/`403`/`404`/`409`), mere-export dari `app/services/krs_manager.py` demi kompatibilitas tes Minggu 5, mendaftarkan satu global exception handler `@app.exception_handler(KRSError)` di `app/main.py`, dan menghapus `_handle_krs_error()` manual di `app/routers/krs.py` sembari memastikan lapisan service tetap bebas FastAPI/`HTTPException`.
+- **Prompt:**
+  ```text
+  Konteks:
+  Proyek SEVIMA Mini di `app/services/krs_manager.py`, `app/routers/krs.py`, dan `app/main.py`.
+  Saat ini sudah ada `KRSError`, `KRSNotFoundError`, `KRSStatusError`, `KRSValidationError`, `CourseNotFoundError`, serta tes Minggu 5 di `tests/test_krs_manager.py` dan `tests/test_api_krs.py`.
+
+  Tugas:
+  1. Buat modul exception bersih (mis. `app/services/krs_exceptions.py`, lalu re-export dari `app/services/krs_manager.py` agar impor lama tidak pecah) dengan hierarki polimorfik berbasis atribut `status_code`:
+     - `KRSError(Exception)`: `status_code = 400` (base class)
+     - `KRSValidationError(KRSError)`: `status_code = 400`
+     - `ForbiddenError(KRSError)`: `status_code = 403` (bukan pemilik / bukan dosen PA-nya)
+     - `KRSNotFoundError(KRSError)`: `status_code = 404`
+     - `CourseNotFoundError(KRSError)`: `status_code = 404`
+     - `TransitionError(KRSError)`: `status_code = 409` (transisi status ilegal)
+     - `KRSLockError(KRSError)`: `status_code = 409` (status terkunci atau konflik versi optimis)
+     - Pertahankan `KRSStatusError` sebagai turunan/alias kompatibel `KRSLockError` (`status_code = 409`) agar tes Minggu 5 tetap lulus.
+  2. Daftarkan SATU exception handler global di `app/main.py`:
+     `@app.exception_handler(KRSError)` yang mengembalikan `JSONResponse(status_code=exc.status_code, content={"detail": str(exc)})`.
+  3. Sederhanakan `app/routers/krs.py`: hapus `_handle_krs_error()` manual karena sudah ditangani secara polimorfik oleh handler global di `app/main.py`.
+  4. Pastikan lapisan service tetap TIDAK mengenal FastAPI maupun `HTTPException`.
+
+  Format output: kode per file, lalu jalankan/cek bahwa tes lama tetap kompatibel.
+  ```
+- **Output ringkas:**
+  1. Modul baru [app/services/krs_exceptions.py](file:///home/zainun/git/istn/sevima-mini/app/services/krs_exceptions.py): mendefinisikan 8 kelas exception polimorfik murni Python (`KRSError`, `KRSValidationError`, `ForbiddenError`, `KRSNotFoundError`, `CourseNotFoundError`, `TransitionError`, `KRSLockError`, `KRSStatusError(KRSLockError)`) masing-masing dengan atribut `status_code` tanpa impor FastAPI/`HTTPException` maupun modul internal lain.
+  2. Penyatuan `TransitionError` pada [app/models/krs.py](file:///home/zainun/git/istn/sevima-mini/app/models/krs.py) dengan mengimpor langsung dari `app.services.krs_exceptions`, re-export kompatibel di [app/services/krs_manager.py](file:///home/zainun/git/istn/sevima-mini/app/services/krs_manager.py), serta lazy `__getattr__` pada [app/services/__init__.py](file:///home/zainun/git/istn/sevima-mini/app/services/__init__.py) untuk mencegah *circular import* antara `app.models.krs` dan `app.services.krs_manager`.
+  3. Pendaftaran satu handler global `@app.exception_handler(KRSError)` di [app/main.py](file:///home/zainun/git/istn/sevima-mini/app/main.py) yang menerjemahkan setiap turunan `KRSError` ke `JSONResponse(status_code=exc.status_code, content={"detail": str(exc)})`.
+  4. Penyederhanaan [app/routers/krs.py](file:///home/zainun/git/istn/sevima-mini/app/routers/krs.py): menghapus `_handle_krs_error()` dan seluruh blok `try/except KRSError` sehingga router murni mendelegasikan request ke `KRSManager`.
+  5. **Verifikasi Kompatibilitas:**
+     - `pytest -v tests/test_krs_manager.py tests/test_api_krs.py`: **21/21 passed**.
+     - `pytest -q` (seluruh suite proyek): **114/114 passed**.
+     - Verifikasi AST bebas FastAPI/`HTTPException` di seluruh `app/services/krs_*.py`, uji urutan impor bebas *circular import*, dan uji polimorfisme `krs_exception_handler` untuk ke-8 subclass lulus 100%.
+- **Keputusan Arsitektur Utama:**
+  1. **Polymorphic Exception Dispatch (Open/Closed Principle):** Penambahan domain exception baru di modul KRS cukup mewarisi `KRSError` dan menentukan `status_code`; `app/routers/krs.py` dan `app/main.py` tidak perlu diubah lagi.
+  2. **Unified `TransitionError` Tanpa Circular Import:** Menyatukan `TransitionError` di `krs_exceptions.py` (diimpor oleh `models/krs.py`) dengan *lazy package export* di `app/services/__init__.py` menjamin `TransitionError` yang dilempar dari model `KRS.transition()` otomatis tertangkap oleh `@app.exception_handler(KRSError)` sebagai HTTP `409`.
+- **Commit terkait:** `4957817` - `refactor(krs): add polymorphic KRS exception hierarchy, global handler, and thin router [AI-Assisted]`
+
+### Refleksi (Observe - Plan - Act - Reflect)
+- **Observe:** Definisi `TransitionError` yang terpisah antara `app/models/krs.py` dan `app/services/krs_exceptions.py` akan menyebabkan `TransitionError` dari `KRS.transition()` gagal ditangkap `@app.exception_handler(KRSError)`, sementara impor lintas paket `app.models.krs -> app.services.krs_exceptions` sempat berisiko memicu *circular import* lewat eager import di `app/services/__init__.py`.
+- **Plan:** Memusatkan seluruh hierarki exception di `app/services/krs_exceptions.py` tanpa dependensi eksternal, menerapkan *lazy export* via `__getattr__` di `app/services/__init__.py`, mere-export di `krs_manager.py`, mendaftarkan handler global tunggal di `app/main.py`, dan menghapus `_handle_krs_error()` di router.
+- **Act:** Menerapkan perubahan pada 6 berkas, menjalankan uji urutan impor terisolasi, pemeriksaan AST, verifikasi polimorfisme handler, serta menjalankan `tests/test_krs_manager.py`, `tests/test_api_krs.py` (21 passed), dan seluruh suite pytest (114 passed).
+- **Reflect:** Memindahkan pemetaan status HTTP ke atribut `status_code` pada domain exception + satu handler global menghilangkan boilerplate `try/except` dan `isinstance` berantai di router secara bersih, sembari menjaga lapisan service 100% terisolasi dari FastAPI.
+
+

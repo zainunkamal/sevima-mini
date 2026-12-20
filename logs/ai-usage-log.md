@@ -1592,6 +1592,45 @@
 - **Act:** Membuat `tests/test_krs_properties.py`, memverifikasi 1.000 contoh Hypothesis dengan `--hypothesis-show-statistics`, lalu melakukan commit dan pencatatan log AI.
 - **Reflect:** Isolasi logika domain dari database (yang sudah kita jaga sejak Minggu 5 pada `krs_validators.py`) langsung terbayar: 1.000 skenario acak terverifikasi penuh dalam ~4 detik tanpa setup DB.
 
+---
+
+### Prompt #7 (versi: V7 - Property-Based Testing `ConflictValidator` dengan Pemeriksa Slot-Menit Independen)
+- **Tanggal / alat AI:** 20 Desember 2026 / Antigravity (Gemini)
+- **Tujuan:** Menambahkan property-based test Hypothesis kedua pada `tests/test_krs_properties.py` untuk memverifikasi bahwa seluruh mata kuliah yang diterima oleh `ConflictValidator` bebas bentrok (memakai pemeriksa himpunan slot per menit independen berbasis interval half-open `[mulai_menit, selesai_menit)`, tanpa memanggil fungsi milik `ConflictValidator`) dan setiap penolakan wajib beralasan (beririsan minimal 1 menit).
+- **Prompt:**
+  ```text
+  Konteks:
+  Melanjutkan `tests/test_krs_properties.py` pada proyek SEVIMA Mini dengan `ConflictValidator` dan `KRSContext` di `app/services/krs_validators.py`.
+
+  Tugas:
+  Tambahkan property-based test Hypothesis kedua pada `tests/test_krs_properties.py` untuk memverifikasi properti: "seluruh mata kuliah yang DITERIMA oleh `ConflictValidator` tidak pernah saling bentrok":
+  1. Strategi jadwal acak:
+     - `hari` sengaja dibatasi hanya 3 hari (1..3 = Senin–Rabu) agar bentrok sering terjadi dan validator benar-benar teruji.
+     - `jam_mulai` (mis. antara 07:00 hingga 17:00 dalam kelipatan 30 menit) dan `durasi` (mis. 60, 90, 120, 150, 180 menit) sehingga selalu `jam_mulai < jam_selesai`.
+     - `@settings(max_examples=500, deadline=None)` (atau 1000).
+  2. PENTING — Pemeriksa independen:
+     - JANGAN memanggil fungsi bentrok milik `ConflictValidator` di dalam assert (karena akan menyalin bug yang sama).
+     - Tulis fungsi pemeriksa terpisah yang mengubah tiap mata kuliah menjadi himpunan slot waktu per menit (atau per blok 1 menit `[mulai_menit, selesai_menit)` — half-open interval agar selaras dengan keputusan desain bersambung `<` bukan `<=`): `slot(mk) = {(mk.hari, m) for m in range(mulai_menit, selesai_menit)}`.
+     - Verifikasi properti: `sum(len(s) for s in slots) == len(set().union(*slots))` (tidak ada 1 menit pun yang bertumpuk di hari yang sama).
+     - Tambahkan juga assert kedua: jika `ConflictValidator` menolak satu MK baru, maka himpunan `slot(mk_baru)` HARUS beririsan (`not slot(mk_baru).isdisjoint(gabungan_slot)`) dengan MK yang sudah diterima (penolakan harus beralasan).
+  ```
+- **Output ringkas:**
+  1. Pembaruan [tests/test_krs_properties.py](file:///home/zainun/git/istn/sevima-mini/tests/test_krs_properties.py):
+     - Strategi `_JADWAL_STRATEGY`: `hari` 1..3 (Senin–Rabu), `jam_mulai` 07:00–17:00 kelipatan 30 menit, `durasi` `{60, 90, 120, 150, 180}` menit (`jam_mulai < jam_selesai <= 20:00`).
+     - Pemeriksa independen `_slot_waktu(mk)` yang mengonversi jadwal ke `{(mk.hari, m) for m in range(mulai_menit, selesai_menit)}` (half-open interval) tanpa menyentuh fungsi internal `ConflictValidator`.
+     - `test_conflict_validator_mk_diterima_bebas_bentrok_dan_penolakan_beralasan` (`max_examples=1000, deadline=None`) menegakkan dua asersi per langkah: `sum(len(s) for s in slots) == len(set().union(*slots))` serta saat ditolak wajib `not slot_baru.isdisjoint(gabungan_slot)`.
+  2. **Hasil Eksekusi:** `pytest -v --hypothesis-show-statistics tests/test_krs_properties.py` lulus **2 passed** (`1000 passing, 0 failing` untuk `SKSValidator` dan `1000 passing, 0 failing` untuk `ConflictValidator` dalam 7,89 detik).
+- **Keputusan Arsitektur Utama:**
+  1. **Independent Oracle Testing (Half-Open Minute Sets):** Menggunakan model matematika yang sepenuhnya berbeda (himpunan diskret menit `[mulai, selesai)`) sebagai *oracle* independen memastikan uji properti benar-benar memvalidasi rumus irisan interval `mulai_1 < selesai_2 and mulai_2 < selesai_1` (termasuk kasus tepi jadwal bersambung) tanpa risiko *shared-bug tautology*.
+- **Commit terkait:** `3ade8b2` - `test(krs): add Hypothesis property-based test for ConflictValidator with independent minute-slot checker [AI-Assisted]`
+
+### Refleksi (Observe - Plan - Act - Reflect)
+- **Observe:** Membatasi rentang `hari` hanya 1..3 dan `jam_mulai` kelipatan 30 menit secara efektif meningkatkan kepadatan bentrok dan kasus batas bersambung persis (mis. 10:30–10:30) dalam contoh acak Hypothesis.
+- **Plan:** Membangun pemeriksa independen `_slot_waktu()` berbasis interval half-open 1 menit lalu memverifikasi baik ketiadaan tumpang tindih pada MK diterima maupun keberadaan irisan pada MK ditolak selama 1.000 contoh.
+- **Act:** Menambahkan strategi `_JADWAL_STRATEGY`, `_slot_waktu()`, dan `test_conflict_validator_mk_diterima_bebas_bentrok_dan_penolakan_beralasan` di `tests/test_krs_properties.py`, menjalankan pytest dengan `--hypothesis-show-statistics`, lalu melakukan commit dan mencatatnya di log AI.
+- **Reflect:** Memverifikasi validator lewat *independent oracle* berbasis himpunan menit memberikan jaminan kebenaran matematis yang jauh lebih kuat dibandingkan sekadar beberapa *example-based test* statis.
+
+
 
 
 

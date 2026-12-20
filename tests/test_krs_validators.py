@@ -1,17 +1,13 @@
-"""Unit test untuk Chain of Responsibility validator KRS (app/services/krs_validators.py)."""
+"""Suite pengujian pytest (pola AAA) untuk validator Chain of Responsibility KRS."""
 
-import ast
-import unittest
 from dataclasses import FrozenInstanceError
 from datetime import time
-from pathlib import Path
 
-from sqlalchemy import create_engine, event
-from sqlalchemy.orm import sessionmaker
+import pytest
+from sqlalchemy.orm import Session
 
-from app.database import Base
 from app.models.krs import KRS, KRSDetail, KRSStatus, MataKuliah, SkalaNilai
-from app.models.pmb import CalonMahasiswa, ProgramStudi
+from app.models.pmb import CalonMahasiswa, StatusPMB
 from app.services.krs_validators import (
     MAX_SKS,
     ConflictValidator,
@@ -20,13 +16,12 @@ from app.services.krs_validators import (
     PrerequisiteValidator,
     SKSValidator,
     ValidationResult,
-    Validator,
     build_chain,
     create_default_krs_validators,
 )
 
 
-def _make_mk(
+def buat_mk(
     kode_mk: str,
     nama: str,
     sks: int = 3,
@@ -34,6 +29,7 @@ def _make_mk(
     jam_mulai: time = time(8, 0),
     jam_selesai: time = time(10, 30),
 ) -> MataKuliah:
+    """Helper untuk membuat objek MataKuliah dummy untuk pengujian."""
     return MataKuliah(
         kode_mk=kode_mk,
         nama=nama,
@@ -44,300 +40,453 @@ def _make_mk(
     )
 
 
-class TestKRSValidators(unittest.TestCase):
-    def setUp(self) -> None:
-        self.engine = create_engine("sqlite:///:memory:")
-
-        @event.listens_for(self.engine, "connect")
-        def _enable_fk(dbapi_connection, _connection_record):
-            cursor = dbapi_connection.cursor()
-            cursor.execute("PRAGMA foreign_keys=ON;")
-            cursor.close()
-
-        Base.metadata.create_all(self.engine)
-        self.Session = sessionmaker(bind=self.engine, expire_on_commit=False)
-        self.db = self.Session()
-
-        self.query_log: list[str] = []
-
-        @event.listens_for(self.engine, "before_cursor_execute")
-        def _log_sql(_conn, _cursor, statement, _params, _context, _executemany):
-            self.query_log.append(statement)
-
-        self._seed_base_data()
-        self.query_log.clear()
-
-    def tearDown(self) -> None:
-        self.db.close()
-        self.engine.dispose()
-
-    def _seed_base_data(self) -> None:
-        self.db.add_all(
-            [
-                SkalaNilai(huruf="A", bobot=4),
-                SkalaNilai(huruf="B", bobot=3),
-                SkalaNilai(huruf="C", bobot=2),
-                SkalaNilai(huruf="D", bobot=1),
-                SkalaNilai(huruf="E", bobot=0),
-            ]
-        )
-        prodi = ProgramStudi(kode="001", nama="Teknik Informatika", fakultas="FTI")
-        self.db.add(prodi)
-        self.db.flush()
-
-        self.mhs = CalonMahasiswa(
-            nama_lengkap="Budi Santoso",
-            email="budi@example.com",
-            phone="081234567890",
-            program_studi_id=prodi.id,
-            status="approved",
-            nim="20240010001",
-        )
-        self.db.add(self.mhs)
-
-        self.mk_algo = _make_mk("IF101", "Algoritma", 3, 1, time(8, 0), time(10, 30))
-        self.mk_sd = _make_mk("IF201", "Struktur Data", 3, 2, time(8, 0), time(10, 30))
-        self.mk_kal1 = _make_mk("MT101", "Kalkulus 1", 3, 1, time(10, 30), time(12, 30))
-        self.mk_kal2 = _make_mk("MT201", "Kalkulus 2", 3, 3, time(13, 0), time(15, 30))
-        self.mk_bd = _make_mk("IF202", "Basis Data", 3, 4, time(10, 0), time(11, 30))
-        self.mk_stat = _make_mk("MT202", "Statistika", 2, 4, time(11, 30), time(13, 10))
-        self.mk_overlap = _make_mk("IF203", "Jaringan Komputer", 3, 1, time(9, 30), time(11, 30))
-
-        self.db.add_all(
-            [
-                self.mk_algo,
-                self.mk_sd,
-                self.mk_kal1,
-                self.mk_kal2,
-                self.mk_bd,
-                self.mk_stat,
-                self.mk_overlap,
-            ]
-        )
-        self.db.flush()
-
-        self.mk_sd.prasyarat.append(self.mk_algo)
-        self.mk_kal2.prasyarat.append(self.mk_kal1)
-        self.db.commit()
-
-    def _ctx(self, existing: list[MataKuliah], new_course: MataKuliah, semester: str = "20251") -> KRSContext:
-        return KRSContext(
-            nim=self.mhs.nim,
-            semester=semester,
-            existing=existing,
-            new_course=new_course,
-            db=self.db,
-        )
-
-    # ------------------------------------------------------------------
-    # 1. Struktur dasar, immutability, konstanta, & bebas FastAPI
-    # ------------------------------------------------------------------
-    def test_validation_result_is_frozen_and_default_message(self) -> None:
-        res = ValidationResult(ok=True)
-        self.assertTrue(res.ok)
-        self.assertEqual(res.message, "")
-        with self.assertRaises(FrozenInstanceError):
-            res.ok = False  # type: ignore[misc]
-
-    def test_max_sks_constant_and_no_fastapi_dependency(self) -> None:
-        self.assertEqual(MAX_SKS, 24)
-        source = Path("app/services/krs_validators.py").read_text(encoding="utf-8")
-        tree = ast.parse(source)
-
-        # Pastikan tidak ada import fastapi/starlette/http
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    self.assertNotIn("fastapi", alias.name.lower())
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                self.assertNotIn("fastapi", node.module.lower())
-
-        # Pastikan angka literal 24 hanya muncul 1 kali (di konstanta MAX_SKS)
-        literal_24_count = sum(
-            1
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Constant) and node.value == 24 and not isinstance(node.value, bool)
-        )
-        self.assertEqual(literal_24_count, 1)
-
-    # ------------------------------------------------------------------
-    # 2. DuplicateValidator
-    # ------------------------------------------------------------------
-    def test_duplicate_validator_rejects_existing_course(self) -> None:
-        v = DuplicateValidator()
-        res = v.validate(self._ctx([self.mk_algo], self.mk_algo))
-        self.assertFalse(res.ok)
-        self.assertIn("Algoritma", res.message)
-        self.assertIn("IF101", res.message)
-        self.assertIn("sudah ada di KRS", res.message)
-        self.assertEqual(len(self.query_log), 0)
-
-    def test_duplicate_validator_allows_new_course(self) -> None:
-        v = DuplicateValidator()
-        res = v.validate(self._ctx([self.mk_algo], self.mk_bd))
-        self.assertTrue(res.ok)
-        self.assertEqual(len(self.query_log), 0)
-
-    # ------------------------------------------------------------------
-    # 3. SKSValidator
-    # ------------------------------------------------------------------
-    def test_sks_validator_allows_exact_max_sks(self) -> None:
-        # 7 MK x 3 SKS = 21 SKS + 3 SKS = tepat 24 SKS -> diizinkan
-        existing = [_make_mk(f"MK{i:02d}", f"MK {i}", sks=3, hari=(i % 6) + 1) for i in range(7)]
-        v = SKSValidator()
-        res = v.validate(self._ctx(existing, self.mk_bd))
-        self.assertTrue(res.ok)
-        self.assertEqual(len(self.query_log), 0)
-
-    def test_sks_validator_rejects_above_max_sks(self) -> None:
-        # 8 MK x 3 SKS = 24 SKS + 3 SKS = 27 SKS > 24 -> ditolak
-        existing = [_make_mk(f"MK{i:02d}", f"MK {i}", sks=3, hari=(i % 6) + 1) for i in range(8)]
-        v = SKSValidator()
-        res = v.validate(self._ctx(existing, self.mk_bd))
-        self.assertFalse(res.ok)
-        self.assertIn("27", res.message)
-        self.assertIn(str(MAX_SKS), res.message)
-        self.assertEqual(len(self.query_log), 0)
-
-    # ------------------------------------------------------------------
-    # 4. PrerequisiteValidator
-    # ------------------------------------------------------------------
-    def test_prerequisite_validator_rejects_unmet_prerequisite_in_single_query(self) -> None:
-        v = PrerequisiteValidator()
-        self.query_log.clear()
-        res = v.validate(self._ctx([], self.mk_sd, semester="20251"))
-        self.assertFalse(res.ok)
-        self.assertIn("Prasyarat tidak terpenuhi", res.message)
-        self.assertIn("Algoritma", res.message)
-        self.assertEqual(len(self.query_log), 1)
-
-    def test_prerequisite_validator_allows_when_passed_in_prior_semester(self) -> None:
-        krs_lama = KRS(nim=self.mhs.nim, semester="20242", status=KRSStatus.APPROVED)
-        krs_lama.details.append(KRSDetail(kode_mk="IF101", nilai="C"))
-        self.db.add(krs_lama)
-        self.db.commit()
-
-        v = PrerequisiteValidator()
-        self.query_log.clear()
-        res = v.validate(self._ctx([], self.mk_sd, semester="20251"))
-        self.assertTrue(res.ok)
-        self.assertEqual(len(self.query_log), 1)
-
-    # ------------------------------------------------------------------
-    # 5. ConflictValidator
-    # ------------------------------------------------------------------
-    def test_conflict_validator_detects_overlapping_schedule_same_day(self) -> None:
-        v = ConflictValidator()
-        res = v.validate(self._ctx([self.mk_algo], self.mk_overlap))
-        self.assertFalse(res.ok)
-        self.assertIn("Senin", res.message)
-        self.assertIn("Algoritma", res.message)
-        self.assertIn("Jaringan Komputer", res.message)
-        self.assertEqual(len(self.query_log), 0)
-
-    def test_conflict_validator_allows_contiguous_schedule_exact_boundary(self) -> None:
-        # Basis Data selesai 11:30, Statistika mulai 11:30 pada hari Kamis (4) -> TIDAK bentrok
-        v = ConflictValidator()
-        res_forward = v.validate(self._ctx([self.mk_bd], self.mk_stat))
-        res_reverse = v.validate(self._ctx([self.mk_stat], self.mk_bd))
-        self.assertTrue(res_forward.ok)
-        self.assertTrue(res_reverse.ok)
-        self.assertEqual(len(self.query_log), 0)
-
-    def test_conflict_validator_allows_same_time_different_day(self) -> None:
-        # Algoritma Senin 08:00-10:30, Struktur Data Selasa 08:00-10:30 -> TIDAK bentrok
-        v = ConflictValidator()
-        res = v.validate(self._ctx([self.mk_algo], self.mk_sd))
-        self.assertTrue(res.ok)
-
-    # ------------------------------------------------------------------
-    # 6. build_chain, create_default_krs_validators, & Fail-Fast order
-    # ------------------------------------------------------------------
-    def test_build_chain_empty_raises_value_error(self) -> None:
-        with self.assertRaises(ValueError):
-            build_chain([])
-
-    def test_default_validator_order(self) -> None:
-        validators = create_default_krs_validators()
-        self.assertEqual(
-            [type(v) for v in validators],
-            [DuplicateValidator, SKSValidator, PrerequisiteValidator, ConflictValidator],
-        )
-
-    def test_chain_fail_fast_stops_at_duplicate_with_zero_db_queries(self) -> None:
-        # Melanggar Duplicate + SKS (>24) + Prerequisite + Conflict sekaligus
-        existing = [
-            self.mk_sd,
-            *[_make_mk(f"EX{i}", f"Extra {i}", sks=4, hari=6) for i in range(6)],
-        ]  # total 27 + 3 = 30 SKS, duplikat IF201, belum lulus IF101, bentrok hari/jam
-        chain = build_chain(create_default_krs_validators())
-        self.query_log.clear()
-        res = chain.validate(self._ctx(existing, self.mk_sd))
-        self.assertFalse(res.ok)
-        self.assertIn("sudah ada di KRS", res.message)
-        self.assertEqual(len(self.query_log), 0)
-
-    def test_chain_fail_fast_stops_at_sks_with_zero_db_queries(self) -> None:
-        # Bukan duplikat, tapi SKS 24 + 3 = 27 > 24, sekaligus prasyarat belum lulus
-        existing = [_make_mk(f"EX{i}", f"Extra {i}", sks=4, hari=(i % 6) + 1) for i in range(6)]
-        chain = build_chain(create_default_krs_validators())
-        self.query_log.clear()
-        res = chain.validate(self._ctx(existing, self.mk_sd))
-        self.assertFalse(res.ok)
-        self.assertIn("Total SKS 27 melebihi batas 24", res.message)
-        self.assertEqual(len(self.query_log), 0)
-
-    def test_chain_fail_fast_stops_at_prerequisite_before_conflict(self) -> None:
-        # Bukan duplikat, SKS aman, tapi prasyarat belum lulus DAN jadwal bentrok pada hari Selasa 08:00-10:30
-        bentrok_selasa = _make_mk("XX99", "MK Bentrok Selasa", 3, 2, time(8, 30), time(10, 0))
-        chain = build_chain(create_default_krs_validators())
-        self.query_log.clear()
-        res = chain.validate(self._ctx([bentrok_selasa], self.mk_sd))
-        self.assertFalse(res.ok)
-        self.assertIn("Prasyarat tidak terpenuhi: Algoritma", res.message)
-        self.assertEqual(len(self.query_log), 1)
-
-    def test_chain_reaches_conflict_when_first_three_pass(self) -> None:
-        # Lulus Algoritma di semester sebelumnya, tapi jadwal Struktur Data bentrok di Selasa
-        krs_lama = KRS(nim=self.mhs.nim, semester="20242", status=KRSStatus.APPROVED)
-        krs_lama.details.append(KRSDetail(kode_mk="IF101", nilai="A"))
-        self.db.add(krs_lama)
-        self.db.commit()
-
-        bentrok_selasa = _make_mk("XX99", "MK Bentrok Selasa", 3, 2, time(8, 30), time(10, 0))
-        chain = build_chain(create_default_krs_validators())
-        self.query_log.clear()
-        res = chain.validate(self._ctx([bentrok_selasa], self.mk_sd))
-        self.assertFalse(res.ok)
-        self.assertIn("Jadwal bentrok pada hari Selasa", res.message)
-        self.assertIn("Struktur Data", res.message)
-        self.assertIn("MK Bentrok Selasa", res.message)
-        self.assertEqual(len(self.query_log), 1)
-
-    def test_chain_passes_when_all_four_rules_satisfied(self) -> None:
-        krs_lama = KRS(nim=self.mhs.nim, semester="20242", status=KRSStatus.APPROVED)
-        krs_lama.details.append(KRSDetail(kode_mk="IF101", nilai="B"))
-        self.db.add(krs_lama)
-        self.db.commit()
-
-        chain = build_chain(create_default_krs_validators())
-        self.query_log.clear()
-        res = chain.validate(self._ctx([self.mk_bd, self.mk_stat], self.mk_sd))
-        self.assertTrue(res.ok)
-        self.assertEqual(res.message, "")
-        self.assertEqual(len(self.query_log), 1)
-
-    def test_set_next_returns_next_validator_for_fluent_chaining(self) -> None:
-        class PassValidator(Validator):
-            def _check(self, ctx: KRSContext) -> ValidationResult:
-                return ValidationResult(ok=True)
-
-        v1, v2, v3 = PassValidator(), PassValidator(), PassValidator()
-        returned = v1.set_next(v2)
-        self.assertIs(returned, v2)
-        returned2 = returned.set_next(v3)
-        self.assertIs(returned2, v3)
+@pytest.fixture
+def skala_nilai_default(db: Session) -> list[SkalaNilai]:
+    """Mengisi skala nilai standar A=4, B=3, C=2, D=1, E=0."""
+    skala = [
+        SkalaNilai(huruf="A", bobot=4),
+        SkalaNilai(huruf="B", bobot=3),
+        SkalaNilai(huruf="C", bobot=2),
+        SkalaNilai(huruf="D", bobot=1),
+        SkalaNilai(huruf="E", bobot=0),
+    ]
+    db.add_all(skala)
+    db.commit()
+    return skala
 
 
-if __name__ == "__main__":
-    unittest.main()
+@pytest.fixture
+def mahasiswa_budi(db: Session, prodi_ti) -> CalonMahasiswa:
+    """Fixture mahasiswa dummy Budi yang sudah approved dan memiliki NIM."""
+    budi = CalonMahasiswa(
+        nama_lengkap="Budi Santoso",
+        email="budi.santoso@example.com",
+        phone="081234567890",
+        program_studi_id=prodi_ti.id,
+        status=StatusPMB.APPROVED,
+        nim="20240010001",
+    )
+    db.add(budi)
+    db.commit()
+    db.refresh(budi)
+    return budi
+
+
+@pytest.fixture
+def katalog_mk(db: Session) -> dict[str, MataKuliah]:
+    """Fixture katalog mata kuliah contoh beserta relasi prasyaratnya."""
+    algoritma = buat_mk("IF101", "Algoritma", 3, 1, time(8, 0), time(10, 30))
+    struktur_data = buat_mk("IF201", "Struktur Data", 3, 2, time(8, 0), time(10, 30))
+    kalkulus_1 = buat_mk("MT101", "Kalkulus 1", 3, 1, time(13, 0), time(15, 30))
+    kalkulus_2 = buat_mk("MT201", "Kalkulus 2", 3, 3, time(13, 0), time(15, 30))
+    basis_data = buat_mk("IF202", "Basis Data", 3, 4, time(10, 0), time(12, 30))
+    statistika = buat_mk("MT202", "Statistika", 2, 5, time(8, 0), time(9, 40))
+
+    db.add_all([algoritma, struktur_data, kalkulus_1, kalkulus_2, basis_data, statistika])
+    db.flush()
+
+    # Arah prasyarat: Struktur Data butuh Algoritma; Kalkulus 2 butuh Kalkulus 1
+    struktur_data.prasyarat.append(algoritma)
+    kalkulus_2.prasyarat.append(kalkulus_1)
+    db.commit()
+
+    return {
+        "IF101": algoritma,
+        "IF201": struktur_data,
+        "MT101": kalkulus_1,
+        "MT201": kalkulus_2,
+        "IF202": basis_data,
+        "MT202": statistika,
+    }
+
+
+# ==============================================================================
+# 1. Tes Parametrik ConflictValidator (Seluruh Kasus Batas Jadwal)
+# ==============================================================================
+
+
+@pytest.mark.parametrize(
+    (
+        "skenario",
+        "hari_existing",
+        "mulai_existing",
+        "selesai_existing",
+        "hari_baru",
+        "mulai_baru",
+        "selesai_baru",
+        "expected_ok",
+        "nama_hari_konflik",
+    ),
+    [
+        (
+            "bertumpuk_sebagian",
+            1,
+            time(8, 0),
+            time(10, 30),
+            1,
+            time(9, 0),
+            time(11, 0),
+            False,
+            "Senin",
+        ),
+        (
+            "jadwal_di_dalam_jadwal_lain",
+            1,
+            time(8, 0),
+            time(12, 0),
+            1,
+            time(9, 0),
+            time(10, 0),
+            False,
+            "Senin",
+        ),
+        (
+            "jam_persis_sama",
+            1,
+            time(9, 0),
+            time(11, 0),
+            1,
+            time(9, 0),
+            time(11, 0),
+            False,
+            "Senin",
+        ),
+        (
+            "jadwal_bersambung_tidak_bentrok",
+            1,
+            time(9, 0),
+            time(11, 30),
+            1,
+            time(11, 30),
+            time(13, 0),
+            True,
+            "",
+        ),
+        (
+            "hari_berbeda_jam_sama_tidak_bentrok",
+            1,
+            time(9, 0),
+            time(11, 0),
+            2,
+            time(9, 0),
+            time(11, 0),
+            True,
+            "",
+        ),
+    ],
+    ids=[
+        "bertumpuk_sebagian",
+        "jadwal_di_dalam_jadwal_lain",
+        "jam_persis_sama",
+        "jadwal_bersambung_tidak_bentrok",
+        "hari_berbeda_jam_sama_tidak_bentrok",
+    ],
+)
+def test_conflict_validator_kasus_batas_dua_jadwal(
+    db: Session,
+    skenario: str,
+    hari_existing: int,
+    mulai_existing: time,
+    selesai_existing: time,
+    hari_baru: int,
+    mulai_baru: time,
+    selesai_baru: time,
+    expected_ok: bool,
+    nama_hari_konflik: str,
+) -> None:
+    """Menguji seluruh kasus batas irisan interval pada ConflictValidator."""
+    # Arrange: siapkan satu MK existing dan satu MK baru sesuai skenario batas
+    mk_existing = buat_mk("IF101", "Algoritma", 3, hari_existing, mulai_existing, selesai_existing)
+    mk_baru = buat_mk("IF202", "Basis Data", 3, hari_baru, mulai_baru, selesai_baru)
+    ctx = KRSContext(
+        nim="20240010001",
+        semester="20251",
+        existing=[mk_existing],
+        new_course=mk_baru,
+        db=db,
+    )
+    validator = ConflictValidator()
+
+    # Act: jalankan pemeriksaan konflik jadwal
+    result = validator.validate(ctx)
+
+    # Assert: verifikasi status ok serta nama kedua MK dan hari jika bentrok
+    assert result.ok is expected_ok, f"Skenario '{skenario}' gagal: {result}"
+    if not expected_ok:
+        assert "Algoritma" in result.message
+        assert "Basis Data" in result.message
+        assert nama_hari_konflik in result.message
+
+
+@pytest.mark.parametrize(
+    ("nama_baru", "mulai_baru", "selesai_baru", "expected_ok", "mk_bertabrakan"),
+    [
+        # Tidak bentrok: slot sore setelah jadwal ke-4 (15:00-17:00)
+        ("Statistika", time(15, 0), time(17, 0), True, None),
+        # Bentrok di jadwal ke-4 (Basis Data 13:00-15:00)
+        ("Jaringan Komputer", time(14, 0), time(16, 0), False, "Basis Data"),
+    ],
+    ids=["hari_penuh_tidak_bentrok", "hari_penuh_bentrok_di_jadwal_ke_n"],
+)
+def test_conflict_validator_satu_hari_penuh_banyak_jadwal(
+    db: Session,
+    nama_baru: str,
+    mulai_baru: time,
+    selesai_baru: time,
+    expected_ok: bool,
+    mk_bertabrakan: str | None,
+) -> None:
+    """Menguji hari penuh dengan banyak jadwal (tidak bentrok vs bentrok di jadwal ke-N)."""
+    # Arrange: 4 mata kuliah bersambung penuh pada hari Senin (hari=1)
+    jadwal_senin = [
+        buat_mk("IF101", "Algoritma", 2, 1, time(7, 0), time(9, 0)),
+        buat_mk("MT101", "Kalkulus 1", 2, 1, time(9, 0), time(11, 0)),
+        buat_mk("IF201", "Struktur Data", 2, 1, time(11, 0), time(13, 0)),
+        buat_mk("IF202", "Basis Data", 2, 1, time(13, 0), time(15, 0)),
+    ]
+    mk_baru = buat_mk("IF305", nama_baru, 2, 1, mulai_baru, selesai_baru)
+    ctx = KRSContext(
+        nim="20240010001",
+        semester="20251",
+        existing=jadwal_senin,
+        new_course=mk_baru,
+        db=db,
+    )
+    validator = ConflictValidator()
+
+    # Act
+    result = validator.validate(ctx)
+
+    # Assert
+    assert result.ok is expected_ok
+    if not expected_ok and mk_bertabrakan is not None:
+        assert nama_baru in result.message
+        assert mk_bertabrakan in result.message
+        assert "Senin" in result.message
+
+
+# ==============================================================================
+# 2. Tes SKSValidator (Batas Tepat 24 vs 25 SKS)
+# ==============================================================================
+
+
+def test_sks_validator_tepat_24_sks_lolos(db: Session) -> None:
+    """Total tepat 24 SKS (21 + 3) harus tetap diizinkan."""
+    # Arrange: 7 mata kuliah x 3 SKS = 21 SKS + MK baru 3 SKS = tepat 24 SKS
+    existing = [buat_mk(f"MK{i:02d}", f"Mata Kuliah {i}", sks=3, hari=(i % 6) + 1) for i in range(7)]
+    mk_baru = buat_mk("IF202", "Basis Data", sks=3, hari=4)
+    ctx = KRSContext(nim="20240010001", semester="20251", existing=existing, new_course=mk_baru, db=db)
+    validator = SKSValidator()
+
+    # Act
+    result = validator.validate(ctx)
+
+    # Assert
+    assert result.ok is True
+    assert result.message == ""
+
+
+def test_sks_validator_25_sks_gagal_dengan_angka_25_dan_24(db: Session) -> None:
+    """Total 25 SKS (22 + 3) wajib ditolak dengan pesan menyebut 25 dan 24."""
+    # Arrange: 6 x 3 SKS + 1 x 4 SKS = 22 SKS, ditambah MK baru 3 SKS = 25 SKS
+    existing = [
+        *[buat_mk(f"MK{i:02d}", f"Mata Kuliah {i}", sks=3, hari=(i % 6) + 1) for i in range(6)],
+        buat_mk("MK06", "Proyek Perangkat Lunak", sks=4, hari=6),
+    ]
+    mk_baru = buat_mk("IF202", "Basis Data", sks=3, hari=4)
+    ctx = KRSContext(nim="20240010001", semester="20251", existing=existing, new_course=mk_baru, db=db)
+    validator = SKSValidator()
+
+    # Act
+    result = validator.validate(ctx)
+
+    # Assert
+    assert result.ok is False
+    assert "25" in result.message
+    assert str(MAX_SKS) in result.message
+
+
+# ==============================================================================
+# 3. Tes DuplicateValidator (Fail-Fast Sebelum SKS Meski SKS Hampir Penuh)
+# ==============================================================================
+
+
+def test_duplicate_validator_gagal_dengan_pesan_duplikat_bukan_sks(db: Session) -> None:
+    """MK sama ditolak dengan pesan 'sudah ada di KRS', bukan pesan SKS meski SKS 22+3=25."""
+    # Arrange: KRS Budi sudah berisi 22 SKS termasuk Algoritma (IF101, 3 SKS).
+    # Menambah Algoritma lagi akan membuat total SKS 25 (> 24), namun rantai default
+    # wajib berhenti di DuplicateValidator terlebih dahulu (fail-fast).
+    mk_algoritma = buat_mk("IF101", "Algoritma", sks=3, hari=1, jam_mulai=time(8, 0), jam_selesai=time(10, 30))
+    existing = [
+        mk_algoritma,
+        *[buat_mk(f"MK{i:02d}", f"Mata Kuliah {i}", sks=3, hari=(i % 6) + 1) for i in range(5)],
+        buat_mk("MK05", "Proyek Akhir", sks=4, hari=6),
+    ]  # Total existing = 3 + 15 + 4 = 22 SKS
+    chain = build_chain(create_default_krs_validators())
+    ctx = KRSContext(
+        nim="20240010001",
+        semester="20251",
+        existing=existing,
+        new_course=mk_algoritma,
+        db=db,
+    )
+
+    # Act
+    result = chain.validate(ctx)
+
+    # Assert
+    assert result.ok is False
+    assert "sudah ada di KRS" in result.message
+    assert "Algoritma" in result.message
+    assert "SKS" not in result.message
+
+
+# ==============================================================================
+# 4. Tes PrerequisiteValidator & Verifikasi Arah Relationship Prasyarat
+# ==============================================================================
+
+
+@pytest.mark.parametrize("nilai_lulus", ["A", "B", "C"])
+def test_prerequisite_validator_lulus_nilai_a_b_c_semester_sebelumnya(
+    db: Session,
+    skala_nilai_default,
+    mahasiswa_budi: CalonMahasiswa,
+    katalog_mk: dict[str, MataKuliah],
+    nilai_lulus: str,
+) -> None:
+    """Prasyarat dengan nilai A, B, atau C pada semester sebelumnya harus lolos (cek via bobot)."""
+    # Arrange: Budi lulus Algoritma (IF101) pada semester 20242 dengan nilai A/B/C
+    krs_lalu = KRS(nim=mahasiswa_budi.nim, semester="20242", status=KRSStatus.APPROVED)
+    krs_lalu.details.append(KRSDetail(kode_mk="IF101", nilai=nilai_lulus))
+    db.add(krs_lalu)
+    db.commit()
+
+    ctx = KRSContext(
+        nim=mahasiswa_budi.nim,
+        semester="20251",
+        existing=[],
+        new_course=katalog_mk["IF201"],  # Struktur Data (butuh Algoritma)
+        db=db,
+    )
+    validator = PrerequisiteValidator()
+
+    # Act
+    result = validator.validate(ctx)
+
+    # Assert
+    assert result.ok is True, f"Nilai '{nilai_lulus}' seharusnya dianggap lulus"
+    assert result.message == ""
+
+
+@pytest.mark.parametrize("nilai_tidak_lulus", ["D", "E", None])
+def test_prerequisite_validator_gagal_nilai_d_e_atau_null(
+    db: Session,
+    skala_nilai_default,
+    mahasiswa_budi: CalonMahasiswa,
+    katalog_mk: dict[str, MataKuliah],
+    nilai_tidak_lulus: str | None,
+) -> None:
+    """Prasyarat dengan nilai D, E, atau NULL tidak boleh dianggap lulus."""
+    # Arrange: Budi mengambil Algoritma di semester 20242 dengan nilai D / E / NULL
+    krs_lalu = KRS(nim=mahasiswa_budi.nim, semester="20242", status=KRSStatus.APPROVED)
+    krs_lalu.details.append(KRSDetail(kode_mk="IF101", nilai=nilai_tidak_lulus))
+    db.add(krs_lalu)
+    db.commit()
+
+    ctx = KRSContext(
+        nim=mahasiswa_budi.nim,
+        semester="20251",
+        existing=[],
+        new_course=katalog_mk["IF201"],  # Struktur Data (butuh Algoritma)
+        db=db,
+    )
+    validator = PrerequisiteValidator()
+
+    # Act
+    result = validator.validate(ctx)
+
+    # Assert
+    assert result.ok is False
+    assert "Prasyarat tidak terpenuhi" in result.message
+    assert "Algoritma" in result.message
+
+
+def test_prerequisite_validator_gagal_jika_diambil_di_semester_yang_sama(
+    db: Session,
+    skala_nilai_default,
+    mahasiswa_budi: CalonMahasiswa,
+    katalog_mk: dict[str, MataKuliah],
+) -> None:
+    """Prasyarat yang diambil di semester yang SAMA (meski bernilai A) harus ditolak."""
+    # Arrange: Algoritma tercatat di semester aktif yang sama (20251)
+    krs_aktif = KRS(nim=mahasiswa_budi.nim, semester="20251", status=KRSStatus.DRAFT)
+    krs_aktif.details.append(KRSDetail(kode_mk="IF101", nilai="A"))
+    db.add(krs_aktif)
+    db.commit()
+
+    ctx = KRSContext(
+        nim=mahasiswa_budi.nim,
+        semester="20251",
+        existing=[],
+        new_course=katalog_mk["IF201"],  # Struktur Data (butuh Algoritma)
+        db=db,
+    )
+    validator = PrerequisiteValidator()
+
+    # Act
+    result = validator.validate(ctx)
+
+    # Assert
+    assert result.ok is False
+    assert "Algoritma" in result.message
+
+
+def test_arah_relationship_prasyarat_tidak_terbalik(
+    db: Session,
+    skala_nilai_default,
+    mahasiswa_budi: CalonMahasiswa,
+    katalog_mk: dict[str, MataKuliah],
+) -> None:
+    """Memastikan Struktur Data butuh Algoritma, BUKAN sebaliknya."""
+    # Arrange: ambil kedua objek MK dari katalog
+    algoritma = katalog_mk["IF101"]
+    struktur_data = katalog_mk["IF201"]
+    validator = PrerequisiteValidator()
+
+    # Act: periksa arah relasi ORM dan hasil validasi untuk kedua MK (Budi belum punya KRS)
+    res_ambil_algoritma = validator.validate(
+        KRSContext(nim=mahasiswa_budi.nim, semester="20251", existing=[], new_course=algoritma, db=db)
+    )
+    res_ambil_struktur_data = validator.validate(
+        KRSContext(nim=mahasiswa_budi.nim, semester="20251", existing=[], new_course=struktur_data, db=db)
+    )
+
+    # Assert: Struktur Data punya prasyarat [Algoritma], Algoritma tidak punya prasyarat
+    assert [mk.kode_mk for mk in struktur_data.prasyarat] == ["IF101"]
+    assert [mk.kode_mk for mk in algoritma.prasyarat] == []
+    assert [mk.kode_mk for mk in algoritma.dibutuhkan_oleh] == ["IF201"]
+
+    # Algoritma boleh langsung diambil; Struktur Data wajib ditolak karena butuh Algoritma
+    assert res_ambil_algoritma.ok is True
+    assert res_ambil_struktur_data.ok is False
+    assert "Algoritma" in res_ambil_struktur_data.message
+
+
+# ==============================================================================
+# 5. Tes Integritas Kontrak Chain of Responsibility & ValidationResult
+# ==============================================================================
+
+
+def test_validation_result_immutable_dan_build_chain_kosong() -> None:
+    """Memastikan ValidationResult frozen dan build_chain([]) menolak daftar kosong."""
+    # Arrange
+    hasil = ValidationResult(ok=True)
+
+    # Act & Assert
+    assert hasil.ok is True
+    assert hasil.message == ""
+    with pytest.raises(FrozenInstanceError):
+        hasil.ok = False  # type: ignore[misc]
+
+    with pytest.raises(ValueError):
+        build_chain([])

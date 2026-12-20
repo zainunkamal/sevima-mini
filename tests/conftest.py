@@ -7,13 +7,11 @@ if root_dir not in sys.path:
     sys.path.insert(0, root_dir)
 
 import pytest
-from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.database import Base, get_db
-from app.main import app
 from app.models.pmb import JalurMasuk, ProgramStudi
 
 # Engine SQLite in-memory dengan StaticPool agar koneksi persisten & aman multi-thread
@@ -51,6 +49,10 @@ def db():
 @pytest.fixture
 def client(db):
     """Fixture client dengan dependency_overrides untuk get_db (dibersihkan setelah tes)."""
+    # Lazy import agar tes domain/model murni (tanpa HTTP) tetap jalan tanpa FastAPI
+    from fastapi.testclient import TestClient
+    from app.main import app
+
     def override_get_db():
         try:
             yield db

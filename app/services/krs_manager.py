@@ -204,8 +204,38 @@ class KRSManager:
                 "perubahan hanya diizinkan pada status 'draft' atau 'revision'."
             )
 
-    def _ambil_mk_dalam_krs(self, krs_id: int) -> list[MataKuliah]:
-        """Mengambil seluruh objek MataKuliah pada KRS dalam satu query JOIN (bebas N+1)."""
+    def _ambil_mk_dalam_krs(
+        self,
+        krs_id: int,
+        *,
+        current_read: bool = False,
+    ) -> list[MataKuliah]:
+        """Mengambil seluruh objek MataKuliah pada KRS (bebas N+1).
+
+        Jika ``current_read=True`` (wajib pada jalur mutasi ``add_course``), baris
+        ``krs_detail`` milik ``krs_id`` dibaca memakai locking read (``FOR UPDATE``)
+        agar di MySQL InnoDB ``REPEATABLE READ`` selalu membaca versi committed terbaru
+        (menghindari stale MVCC snapshot / write skew), tanpa mengunci tabel master
+        ``mata_kuliah`` sehingga mahasiswa lain tidak ikut terblokir.
+        """
+        if current_read:
+            kode_mk_list = list(
+                self.db.scalars(
+                    select(KRSDetail.kode_mk)
+                    .where(KRSDetail.krs_id == krs_id)
+                    .order_by(KRSDetail.kode_mk.asc())
+                    .with_for_update()
+                ).all()
+            )
+            if not kode_mk_list:
+                return []
+            stmt_mk = (
+                select(MataKuliah)
+                .where(MataKuliah.kode_mk.in_(kode_mk_list))
+                .order_by(MataKuliah.kode_mk.asc())
+            )
+            return list(self.db.scalars(stmt_mk).all())
+
         stmt = (
             select(MataKuliah)
             .join(KRSDetail, KRSDetail.kode_mk == MataKuliah.kode_mk)
@@ -227,7 +257,7 @@ class KRSManager:
                     f"Mata kuliah dengan kode '{kode_mk}' tidak ditemukan."
                 )
 
-            existing_courses = self._ambil_mk_dalam_krs(krs.id)
+            existing_courses = self._ambil_mk_dalam_krs(krs.id, current_read=True)
 
             ctx = KRSContext(
                 nim=nim,

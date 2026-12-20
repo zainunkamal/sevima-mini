@@ -1079,6 +1079,55 @@
 - **Act:** Mengimplementasikan `app/services/krs_validators.py`, menyempurnakan lazy export di `app/services/__init__.py`, menulis dan menjalankan 19 unit test di `tests/test_krs_validators.py` (100% lulus), serta memverifikasi langsung perilaku `FrozenInstanceError` dan `TypeError` untuk kelas abstrak.
 - **Reflect:** Pengujian eksplisit terhadap jumlah query SQL (`before_cursor_execute`) dan kontrak OOP (`frozen=True`, `ABC`) memastikan pola desain tidak hanya rapi di atas kertas, tetapi juga benar-benar bebas N+1 dan tahan terhadap mutasi tak disengaja di runtime.
 
+---
+
+### Prompt #4 (versi: V4 - Suite Pytest Parametrik AAA untuk Validator KRS & Lazy Import FastAPI di `conftest.py`)
+- **Tanggal / alat AI:** 20 Desember 2026 / Antigravity (Gemini)
+- **Tujuan:** Menyusun suite pengujian berbasis `pytest` (pola AAA, `@pytest.mark.parametrize`, data dummy mahasiswa Budi & katalog mata kuliah contoh) di [tests/test_krs_validators.py](file:///home/zainun/git/istn/sevima-mini/tests/test_krs_validators.py) yang mencakup seluruh kasus batas `ConflictValidator`, `SKSValidator`, `DuplicateValidator`, dan `PrerequisiteValidator`, serta memisahkan import FastAPI pada [tests/conftest.py](file:///home/zainun/git/istn/sevima-mini/tests/conftest.py) agar tes domain murni tetap dapat dijalankan tanpa dependency HTTP.
+- **Prompt:**
+  ```text
+  Konteks:
+  Berikut implementasi validator KRS di `app/services/krs_validators.py` pada proyek SEVIMA Mini (pytest sudah terkonfigurasi di `pytest.ini` dan `tests/conftest.py`).
+
+  Tugas:
+  Buat file tes `tests/test_krs_validators.py` memakai pytest (pola AAA, data dummy seperti Budi dan mata kuliah contoh):
+  1. Tes parametrik untuk `ConflictValidator` mencakup seluruh kasus batas:
+     - Bertumpuk sebagian (Senin 08.00-10.30 vs Senin 09.00-11.00) -> bentrok
+     - Satu jadwal di dalam jadwal lain (Senin 08.00-12.00 vs Senin 09.00-10.00) -> bentrok
+     - Jam persis sama (Senin 09.00-11.00 vs Senin 09.00-11.00) -> bentrok
+     - Jadwal bersambung (Senin 09.00-11.30 vs Senin 11.30-13.00) -> TIDAK bentrok
+     - Hari berbeda dengan jam sama (Senin 09.00-11.00 vs Selasa 09.00-11.00) -> TIDAK bentrok
+     - Satu hari penuh dengan banyak jadwal (uji tidak bentrok vs bentrok di jadwal ke-N)
+     - Pastikan pesan error menyebut kedua nama mata kuliah dan harinya.
+  2. Tes untuk `SKSValidator`: total tepat 24 SKS -> lolos; total 25 SKS -> gagal dengan angka 25 dan 24 di pesan.
+  3. Tes untuk `DuplicateValidator`: MK sama -> gagal dengan pesan "sudah ada di KRS" (bukan pesan SKS, walaupun SKS hampir penuh).
+  4. Tes untuk `PrerequisiteValidator`:
+     - Prasyarat lulus nilai A, B, atau C di semester sebelumnya -> lolos (memastikan tidak ada bug perbandingan string).
+     - Prasyarat nilai D, E, atau NULL -> gagal.
+     - Prasyarat diambil di semester yang SAMA -> gagal (harus semester sebelumnya).
+     - Pastikan arah relationship `MataKuliah.prasyarat` tidak terbalik.
+  ```
+- **Output ringkas:**
+  1. Pembaruan [tests/test_krs_validators.py](file:///home/zainun/git/istn/sevima-mini/tests/test_krs_validators.py) ke gaya `pytest` penuh dengan pola AAA (`# Arrange`, `# Act`, `# Assert`) dan fixture lokal (`skala_nilai_default`, `mahasiswa_budi`, `katalog_mk`) yang memanfaatkan `db` & `prodi_ti` dari `tests/conftest.py`:
+     - 7 skenario parametrik `ConflictValidator` (bertumpuk sebagian, jadwal di dalam jadwal lain, jam persis sama, jadwal bersambung `11:30`/`11:30`, hari berbeda jam sama, serta 1 hari penuh berisi 4 jadwal untuk kasus tidak bentrok dan bentrok pada jadwal ke-4) lengkap dengan asersi kedua nama MK dan nama hari.
+     - 2 tes `SKSValidator` (tepat `24` SKS lolos; `25` SKS gagal dengan angka `25` dan `24` di pesan).
+     - 1 tes `DuplicateValidator` lewat rantai default pada kondisi SKS hampir penuh (`22 + 3 = 25`), membuktikan pesan error adalah `"sudah ada di KRS"` (bukan pesan SKS).
+     - 8 tes `PrerequisiteValidator` (parametrik lulus `A`/`B`/`C`, parametrik gagal `D`/`E`/`None`, gagal jika diambil di semester sama `20251`, serta verifikasi arah relationship `MataKuliah.prasyarat` tidak terbalik).
+     - 1 tes kontrak imutabilitas `ValidationResult` dan validasi `build_chain([])`.
+  2. Perbaikan [tests/conftest.py](file:///home/zainun/git/istn/sevima-mini/tests/conftest.py): memindahkan `from fastapi.testclient import TestClient` dan `from app.main import app` ke dalam fixture `client(db)` (*lazy import*) sehingga koleksi `pytest` tidak gagal saat `fastapi` tidak digunakan oleh tes domain/model murni.
+  3. Verifikasi langsung `pytest -v tests/test_krs_validators.py` menghasilkan **`19 passed in 1.06s`**.
+- **Keputusan Arsitektur Utama:**
+  1. **Parametrized Boundary Testing:** Memakai `@pytest.mark.parametrize` dengan `ids` eksplisit untuk memetakan seluruh kombinasi batas interval jadwal dan skala nilai tanpa duplikasi boilerplate tes.
+  2. **Decoupled Test Harness (`conftest.py` Lazy Import):** Menjaga pemisahan antara tes domain murni (SQLAlchemy) dan tes HTTP (FastAPI `TestClient`) di lapisan fixture sehingga tes unit tetap cepat dan independen dari framework web.
+- **Commit terkait:** `b983a58` - `test(krs): refactor KRS validator tests to parametrized pytest AAA suite and lazy-load FastAPI in conftest [AI-Assisted]`
+
+### Refleksi (Observe - Plan - Act - Reflect)
+- **Observe:** Suite uji validator KRS perlu disajikan dalam format `pytest` parametrik berpola AAA yang terintegrasi dengan `conftest.py`, namun import top-level `fastapi.testclient` di `tests/conftest.py` sempat menghambat eksekusi tes domain murni ketika `fastapi` belum terpasang di Python sistem.
+- **Plan:** Menulis ulang seluruh kasus batas `ConflictValidator`, `SKSValidator`, `DuplicateValidator`, dan `PrerequisiteValidator` menggunakan `@pytest.mark.parametrize` dan fixture Budi/katalog MK, lalu memindahkan import `TestClient` dan `app` menjadi *lazy import* di dalam fixture `client`.
+- **Act:** Memperbarui `tests/test_krs_validators.py` dan `tests/conftest.py`, menjalankan `pytest -v tests/test_krs_validators.py` (19/19 passed), melakukan commit, serta mencatatnya pada log penggunaan AI.
+- **Reflect:** Isolasi dependency framework web di level fixture `conftest.py` melengkapi isolasi domain pada `app/services/krs_validators.py`, sehingga seluruh lapisan bisnis KRS dapat diuji cepat secara mandiri.
+
+
 
 
 

@@ -1464,5 +1464,52 @@
 - **Act:** Mengimplementasikan perubahan pada `krs_exceptions.py`, `krs_manager.py`, dan tes arsitektur di `test_krs_manager.py`, lalu memverifikasi 15 skenario workflow + 114/114 tes pytest.
 - **Reflect:** Menggabungkan *pessimistic row locking* (`SELECT ... FOR UPDATE`), *optimistic version check* (`version_id_col` + parameter `version`), dan transaksi tunggal atomik (status + log + notifikasi tanpa I/O eksternal) melindungi workflow persetujuan KRS dari *race condition*, *stale approval*, dan data audit parsial.
 
+---
+
+### Prompt #4 (versi: V4 - Skema Workflow KRS, 3 Endpoint POST Tipis `/submit`, `/approve`, `/revise`, Dokumentasi OpenAPI & Verifikasi 12 Skenario Live)
+- **Tanggal / alat AI:** 20 Desember 2026 / Antigravity (Gemini)
+- **Tujuan:** Memperbarui skema Pydantic v2 di `app/schemas/krs.py` (`KRSOut` + `SubmitKRSRequest`, `ApproveKRSRequest`, `ReviseKRSRequest`), menambahkan 3 endpoint POST tipis di `app/routers/krs.py` (`/submit`, `/approve`, `/revise`) lengkap dengan dokumentasi OpenAPI/Swagger berbahasa Indonesia untuk respons `400`/`403`/`404`/`409`, serta memverifikasi seluruh 12 skenario workflow berurutan terhadap server live FastAPI + MySQL.
+- **Prompt:**
+  ```text
+  Konteks:
+  Melanjutkan `app/schemas/krs.py` dan `app/routers/krs.py` pada proyek SEVIMA Mini.
+  Exception handler global untuk `KRSError` (400/403/404/409) sudah terpasang di `app/main.py`.
+
+  Tugas:
+  1. Perbarui `app/schemas/krs.py`:
+     - Tambahkan field `version`, `submitted_at`, `approved_at`, `diubah_pada`, dan `catatan_revisi` pada `KRSOut`.
+     - Tambahkan skema request:
+       * `SubmitKRSRequest` (opsional `requester_nim: Optional[str] = None` untuk simulasi kepemilikan sementara sebelum modul login).
+       * `ApproveKRSRequest` (`dosen_pa_id: str`, `version: int >= 1`).
+       * `ReviseKRSRequest` (`dosen_pa_id: str`, `catatan: str` minimal 3 karakter non-whitespace, `version: Optional[int] = None`).
+  2. Tambahkan 3 endpoint POST pada router tipis `app/routers/krs.py` (prefix `/api/krs`):
+     - `POST /{nim}/{semester}/submit` -> memanggil `KRSManager(db).submit_krs(...)`, return `KRSOut`.
+     - `POST /{nim}/{semester}/approve` -> memanggil `KRSManager(db).approve_krs(...)`, return `KRSOut`.
+     - `POST /{nim}/{semester}/revise` -> memanggil `KRSManager(db).revise_krs(...)`, return `KRSOut`.
+  3. Lengkapi dokumentasi OpenAPI/Swagger (`summary`, `description`, dan `responses` untuk 400, 403, 404, 409) dengan pesan error berbahasa Indonesia yang jelas (apa yang salah dan apa yang harus dilakukan).
+  4. Pastikan router tetap 100% tipis tanpa logika bisnis.
+  ```
+- **Output ringkas:**
+  1. Pembaruan [app/schemas/krs.py](file:///home/zainun/git/istn/sevima-mini/app/schemas/krs.py) dan ekspor pada [app/schemas/__init__.py](file:///home/zainun/git/istn/sevima-mini/app/schemas/__init__.py):
+     - Penambahan field `version`, `submitted_at`, `approved_at`, `diubah_pada`, dan `catatan_revisi` pada `KRSOut`.
+     - Penambahan `SubmitKRSRequest` (`requester_nim: Optional[str] = None`), `ApproveKRSRequest` (`dosen_pa_id: str`, `version: int >= 1`), dan `ReviseKRSRequest` (`dosen_pa_id: str`, `catatan: str` trim whitespace + `min_length=3`, `version: Optional[int] = None` dengan `ge=1`).
+  2. Pembaruan [app/routers/krs.py](file:///home/zainun/git/istn/sevima-mini/app/routers/krs.py):
+     - Penambahan 3 endpoint tipis tanpa logika bisnis maupun `try/except`: `POST /api/krs/{nim}/{semester}/submit` (dengan `Body(default_factory=SubmitKRSRequest)` agar body opsional `{}` maupun kosong sama-sama valid), `POST /api/krs/{nim}/{semester}/approve`, dan `POST /api/krs/{nim}/{semester}/revise`.
+     - Dokumentasi OpenAPI/Swagger lengkap (`summary`, `description`, dan `responses` `400`/`403`/`404`/`409`) dengan pesan error berbahasa Indonesia yang menjelaskan kesalahan dan tindakan perbaikannya.
+  3. **Verifikasi Menyeluruh:**
+     - Pengujian 14 cek `TestClient` + verifikasi skema `/openapi.json` (status `200`/`400`/`403`/`404`/`409` lengkap, tanpa `422`) lulus 100%, serta seluruh **114/114 tes pytest** lulus.
+     - Eksekusi **12 skenario workflow berurutan** langsung ke server live `uvicorn` (`127.0.0.1:8000`) + MySQL aktif untuk NIM `20260010001` semester `20251` (`dosen_pa="DOSEN001"`): seluruh 12 skenario sesuai (termasuk 4 baris `krs_log` berurutan `submit → revise → submit → approve` dan 2 baris `notifikasi` tersimpan di MySQL), serta penetapan `dosen_pa="DOSEN001"` untuk data uji NIM `20260010002`.
+- **Keputusan Arsitektur Utama:**
+  1. **Zero-Logic Thin Router + Global Polymorphic Handler:** Ketiga endpoint baru masing-masing hanya berisi satu baris delegasi `return KRSManager(db).*`, karena seluruh translasi error `400`/`403`/`404`/`409` otomatis ditangani `@app.exception_handler(KRSError)` di `app/main.py`.
+  2. **Trim-Before-Validate pada `ReviseKRSRequest.catatan`:** Validator `mode="before"` menghapus spasi sebelum pengecekan `min_length=3` sehingga input whitespace seperti `"   "` ditolak sejak lapisan Pydantic (`400 Bad Request`) sebelum membuka transaksi database.
+- **Commit terkait:** `54ae67b` - `feat(krs): add workflow request/response schemas and submit/approve/revise endpoints [AI-Assisted]`
+
+### Refleksi (Observe - Plan - Act - Reflect)
+- **Observe:** Saat pengujian manual di Swagger UI untuk NIM `20260010002`, terungkap dua hal operasional praktis: (1) contoh default `requester_nim` pada `SubmitKRSRequest` (`"20240010001"`) memicu `403` jika tombol Execute ditekan tanpa menyesuaikan atau mengosongkan body menjadi `{}`; (2) baris KRS lama di MySQL hasil uji konkurensi Minggu 5 belum memiliki `dosen_pa` sehingga perlu di-assign (`DOSEN001`) sebelum menguji endpoint `approve`/`revise`.
+- **Plan:** Menyelesaikan skema Pydantic v2 dan 3 endpoint tipis dengan dokumentasi OpenAPI lengkap, menjalankan pengujian otomatis (`TestClient` + `pytest`) dan seluruh 12 skenario berurutan terhadap server live MySQL, lalu menetapkan `dosen_pa="DOSEN001"` untuk data uji yang dibutuhkan.
+- **Act:** Memperbarui `app/schemas/krs.py`, `app/schemas/__init__.py`, dan `app/routers/krs.py`, memverifikasi 114/114 tes pytest serta 12/12 skenario live terhadap MySQL (termasuk verifikasi isi `krs_log` dan `notifikasi`), lalu membuat commit dan mencatatnya di log AI.
+- **Reflect:** Pengujian berurutan langsung terhadap server live dan MySQL (bukan hanya unit test) memastikan seluruh kontrak API, pesan error, kenaikan `version`, dan pencatatan audit `krs_log`/`notifikasi` bekerja konsisten end-to-end.
+
+
 
 

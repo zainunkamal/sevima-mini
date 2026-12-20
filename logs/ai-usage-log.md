@@ -941,6 +941,91 @@
 - **Act:** Menulis skrip uji dan memverifikasi output 10 request (100% unik & gapless), memasang `python-dotenv`, merender dokumen ADR-004 (6 halaman A4 rapi tanpa teks terpotong), memperbarui tabel bukti di `perbaikan/minggu-04/README.md`, dan memastikan status tes tetap hijau.
 - **Reflect:** Kombinasi antara pembuktian empiris berbasis skrip konkurensi dan dokumentasi keputusan arsitektur (ADR) berstandar PDF menyajikan transparansi teknis tingkat tinggi yang membuktikan kesiapan modul PMB untuk lingkungan produksi skala enterprise.
 
+---
+
+## AI Usage Log: Minggu 5
+
+### Prompt #1 (versi: V1 - Model SQLAlchemy 2.0 Modul KRS, Migrasi Alembic & Seeding Awal)
+- **Tanggal / alat AI:** 20 Desember 2026 / Antigravity (Gemini)
+- **Tujuan:** Melanjutkan basis kode FastAPI "SEVIMA Mini" ke modul KRS dengan membuat model SQLAlchemy 2.0 (`mata_kuliah`, `prerequisite` sebagai `Table`, `krs`, `krs_detail`, `skala_nilai`), relasi self-referencing `MataKuliah.prasyarat` dengan `primaryjoin`/`secondaryjoin` eksplisit, migrasi Alembic (`down_revision = '20261114_0002'`), serta pembaruan `app/seed.py` yang idempoten.
+- **Prompt:**
+  ```text
+  Anda adalah backend engineer Python senior.
+
+  Konteks:
+  Melanjutkan proyek FastAPI "SEVIMA Mini" yang sudah ada dari modul PMB (BUKAN membuat proyek baru).
+  Stack: Python 3, FastAPI, SQLAlchemy 2.0 (Mapped, mapped_column, DeclarativeBase dari app/database.py — BUKAN gaya lama), Alembic (revisi terakhir: '20261114_0002' di app/alembic/versions/), SQLite (dev, PRAGMA foreign_keys=ON sudah aktif) dan MySQL (produksi).
+  Referensi modul PMB yang sudah ada: tabel `calon_mahasiswa` memiliki kolom `nim` (String(20), UNIQUE, nullable=True).
+
+  Tugas:
+  1. Buat model SQLAlchemy 2.0 di `app/models/krs.py` dan ekspor di `app/models/__init__.py` untuk tabel berikut:
+     - `mata_kuliah`, `prerequisite` (Table object), `krs` (Enum KRSStatus, UNIQUE (nim, semester)), `krs_detail` (UNIQUE (krs_id, kode_mk), cascade="all, delete-orphan"), `skala_nilai`.
+  2. Pada `MataKuliah`, definisikan relationship self-referencing `prasyarat` dengan `primaryjoin` dan `secondaryjoin` EKSPLISIT (lambda) beserta penjelasan arah kedua join.
+  3. Buat migrasi Alembic baru (`down_revision = '20261114_0002'`) lengkap dengan `upgrade()` dan `downgrade()` (urutan drop memperhatikan FK) serta `PRAGMA foreign_keys = ON` untuk SQLite.
+  4. Perbarui `app/seed.py` untuk mengisi data awal `skala_nilai` (A=4..E=0) dan data dummy mata kuliah + prasyarat.
+
+  [Dilanjutkan instruksi pengguna:]
+  coba kamu test alembic dan python app/seed.py
+  ```
+- **Output ringkas:**
+  1. Model SQLAlchemy 2.0 pada [app/models/krs.py](file:///home/zainun/git/istn/sevima-mini/app/models/krs.py) dan ekspor pada [app/models/__init__.py](file:///home/zainun/git/istn/sevima-mini/app/models/__init__.py):
+     - `MataKuliah` dengan CHECK constraint `sks BETWEEN 1 AND 4`, `hari BETWEEN 1 AND 6`, `jam_mulai < jam_selesai`, serta relasi self-referencing `prasyarat` (`primaryjoin`: `MataKuliah.kode_mk == prerequisite.c.kode_mk`, `secondaryjoin`: `MataKuliah.kode_mk == prerequisite.c.kode_prasyarat`) dan relasi balik `dibutuhkan_oleh`.
+     - `prerequisite` sebagai SQLAlchemy `Table` object (PK gabungan `(kode_mk, kode_prasyarat)`, FK ke `mata_kuliah.kode_mk`, dan CHECK `kode_mk <> kode_prasyarat`).
+     - `KRS` dengan FK `nim -> calon_mahasiswa.nim`, Enum `KRSStatus` (`draft`, `submitted`, `approved`, `revision`; default `draft`) dengan CHECK constraint `ck_krs_status`, UNIQUE `(nim, semester)`, dan relasi `details` memakai `cascade="all, delete-orphan"`.
+     - `KRSDetail` dengan FK `krs_id -> krs.id` (`ON DELETE CASCADE`), FK `kode_mk -> mata_kuliah.kode_mk` (`ON DELETE RESTRICT`), `nilai` nullable, dan UNIQUE `(krs_id, kode_mk)`.
+     - `SkalaNilai` dengan PK `huruf` dan CHECK `bobot BETWEEN 0 AND 4`.
+  2. Migrasi Alembic baru pada [app/alembic/versions/20261220_0003_create_krs_tables.py](file:///home/zainun/git/istn/sevima-mini/app/alembic/versions/20261220_0003_create_krs_tables.py) (`down_revision = '20261114_0002'`) dengan `PRAGMA foreign_keys = ON;` untuk SQLite pada `upgrade()` dan `downgrade()` serta urutan drop aman FK (`krs_detail` → `krs` → `prerequisite` → `skala_nilai` → `mata_kuliah`).
+  3. Pembaruan [app/seed.py](file:///home/zainun/git/istn/sevima-mini/app/seed.py) secara idempoten untuk `skala_nilai` (A=4..E=0) dan 6 mata kuliah dummy (`Algoritma`, `Struktur Data` butuh `Algoritma`, `Kalkulus 1`, `Kalkulus 2` butuh `Kalkulus 1`, `Basis Data`, `Statistika`).
+  4. Verifikasi empiris menggunakan SQLAlchemy `2.0.59` dan Alembic `1.20.1` pada salinan database: siklus `upgrade head` → `downgrade -1` → `upgrade head`, idempotensi `seed_data()` (2x eksekusi), arah relasi `prasyarat`, serta `cascade="all, delete-orphan"` seluruhnya lolos. Ditemukan paket `python3-dotenv` belum terpasang di Python sistem saat memanggil CLI `alembic` langsung.
+- **Keputusan Arsitektur Utama:**
+  1. **Cross-Dialect Enum + Explicit CHECK Constraint:** Menggunakan `SAEnum(..., native_enum=False, create_constraint=False)` dipadukan dengan `CheckConstraint` bernama `ck_krs_status` agar tipe objek di ORM tetap berupa `KRSStatus` sekaligus menghasilkan DDL portabel untuk SQLite dan MySQL 8.0+.
+  2. **FK-Safe Downgrade untuk MySQL InnoDB & SQLite:** Menggunakan `op.drop_table(...)` berurutan dari child ke parent tanpa `op.drop_index()` terpisah pada kolom FK, mencegah error MySQL `ERROR 1553 (Cannot drop index needed in a foreign key constraint)`.
+- **Commit terkait:** `45b7aa0` - `feat(krs): add KRS SQLAlchemy 2.0 models, Alembic migration, and seed data [AI-Assisted]`
+
+### Refleksi (Observe - Plan - Act - Reflect)
+- **Observe:** Modul KRS memerlukan integrasi langsung ke kolom unik `calon_mahasiswa.nim` dari modul PMB yang sudah ada, serta pemodelan graf prasyarat *self-referencing* yang sangat rawan terbalik arah join-nya jika tidak eksplisit.
+- **Plan:** Memodelkan seluruh 5 tabel KRS memakai SQLAlchemy 2.0 `Mapped`/`mapped_column`, mendokumentasikan semantik `primaryjoin` dan `secondaryjoin` pada `MataKuliah.prasyarat`, menyiapkan migrasi Alembic berantai dari `20261114_0002`, dan menguji penuh siklus migrasi + seeding.
+- **Act:** Membuat `app/models/krs.py`, memperbarui `app/models/__init__.py`, membuat migrasi `20261220_0003_create_krs_tables.py`, memperbarui `app/seed.py`, serta memverifikasi siklus upgrade/downgrade dan relasi ORM dengan SQLAlchemy 2.0 & Alembic.
+- **Reflect:** Pengujian langsung terhadap siklus `upgrade → seed → downgrade` saat `PRAGMA foreign_keys = ON` efektif mendeteksi potensi pelanggaran urutan drop tabel maupun ketidakcocokan arah relasi sejak awal sebelum layanan bisnis dibangun.
+
+---
+
+### Prompt #2 (versi: V2 - Query Cek Prasyarat `NOT EXISTS`, Analisis Indeks & Panduan `EXPLAIN` MySQL)
+- **Tanggal / alat AI:** 20 Desember 2026 / Antigravity (Gemini)
+- **Tujuan:** Membangun fungsi query tunggal bebas N+1 `prasyarat_belum_lulus()` berbasis SQLAlchemy 2.0 (`NOT EXISTS`) beserta padanan raw SQL di `app/services/krs_queries.py`, menganalisis cakupan indeks PK/UNIQUE dan usulan covering index, serta menyediakan perintah `EXPLAIN` MySQL (sebelum/sesudah indeks) dan panduan pembacaan kolom `type`.
+- **Prompt:**
+  ```text
+  Konteks:
+  Melanjutkan model KRS SEVIMA Mini di `app/models/krs.py` (`mata_kuliah`, `prerequisite`, `krs`, `krs_detail`, `skala_nilai`) dengan SQLAlchemy 2.0 dan MySQL/SQLite.
+
+  Tugas:
+  1. Buat modul `app/services/krs_queries.py` berisi fungsi `prasyarat_belum_lulus(db: Session, nim: str, semester_aktif: str, kode_mk: str) -> list[str]` (SQLAlchemy 2.0) beserta padanan raw SQL-nya (pola `NOT EXISTS`, `krs.semester < :semester_aktif`, `skala_nilai.bobot >= 2`).
+  2. Batasan wajib: perbandingan via `skala_nilai.bobot` (bukan string `nilai >= 'C'`), `nilai IS NULL` tidak dianggap lulus, tanpa query di dalam loop (hindari N+1).
+  3. Analisis indeks: kolom di `WHERE`/`JOIN`, indeks otomatis PK/UNIQUE, dan usulan indeks tambahan (`=` didahulukan, rentang seperti `semester` belakangan).
+  4. Perintah SQL `EXPLAIN` MySQL sebelum dan sesudah indeks, serta cara membaca kolom `type` (`ALL` vs `ref`/`eq_ref`) untuk dokumentasi.
+
+  [Dilanjutkan instruksi pengguna:]
+  Minta tolong tadi hasil ini saya mau kamu commit, kemudian tambahkan pada logs/ai-usage-log.md
+  ```
+- **Output ringkas:**
+  1. Modul baru [app/services/krs_queries.py](file:///home/zainun/git/istn/sevima-mini/app/services/krs_queries.py) dan ekspor pada [app/services/__init__.py](file:///home/zainun/git/istn/sevima-mini/app/services/__init__.py):
+     - `prasyarat_belum_lulus(db, nim, semester_aktif, kode_mk) -> list[str]` memakai `select()` + `~exists(...)` terkorrelasi ke `prerequisite`, `INNER JOIN skala_nilai` dengan `skala_nilai.bobot >= 2`, `KRSDetail.nilai.is_not(None)`, dan `KRS.semester < semester_aktif`.
+     - Konstanta `PRASYARAT_BELUM_LULUS_SQL` dan helper `prasyarat_belum_lulus_raw()` sebagai padanan raw SQL yang setara 100%.
+  2. Verifikasi 8 skenario batas (belum ambil, tanpa prasyarat, nilai `D` & `NULL`, isolasi antar `nim`, pengambilan di semester aktif, mengulang MK hingga lulus `C`, dan perubahan semester aktif) dengan pembuktian `len(query_log) == 1` (single query, bebas N+1) serta pemeriksaan `EXPLAIN QUERY PLAN`.
+  3. Analisis indeks komprehensif: mengonfirmasi `pk_prerequisite (kode_mk, kode_prasyarat)`, `pk_mata_kuliah (kode_mk)`, `uq_krs_nim_semester (nim, semester)` (equality `nim` di depan, range `semester` di belakang), `uq_krs_detail_krs_mk (krs_id, kode_mk)`, dan `pk_skala_nilai (huruf)` sudah otomatis terindeks, serta mengusulkan covering index `ix_krs_detail_krs_mk_nilai ON krs_detail (krs_id, kode_mk, nilai)` untuk mengeliminasi *table lookup* saat membaca `nilai`.
+  4. Dokumentasi perintah `EXPLAIN` & `EXPLAIN ANALYZE` MySQL sebelum/sesudah indeks beserta panduan membaca kolom `type` (`const`, `eq_ref`, `ref`, `range`, `index`, `ALL`), `key`, `rows`, dan `Extra` (`Using index`, `Not exists`/`FirstMatch`).
+- **Keputusan Arsitektur Utama:**
+  1. **Correlated `NOT EXISTS` Single-Query Pattern:** Menghindari pola N+1 loop maupun perbandingan string huruf nilai yang salah secara leksikografis (`'A' < 'C'`), serta secara alami menangani kasus mahasiswa mengulang mata kuliah (*retake*) karena cukup 1 riwayat lulus (`bobot >= 2`) sebelum `semester_aktif`.
+  2. **Index-First Query Design (Equality-Before-Range & Covering Index):** Memanfaatkan indeks komposit `(nim, semester)` yang sesuai aturan *leftmost prefix* B-Tree (`=` dulu baru `<`), serta melengkapinya dengan usulan covering index `(krs_id, kode_mk, nilai)` pada `krs_detail`.
+- **Commit terkait:** `f8d52bf` - `feat(krs): add single-query NOT EXISTS prerequisite check in krs_queries [AI-Assisted]`
+
+### Refleksi (Observe - Plan - Act - Reflect)
+- **Observe:** Pemeriksaan prasyarat KRS sering jatuh pada tiga jebakan klasik: query N+1 di dalam loop mata kuliah, perbandingan string `nilai >= 'C'` yang salah secara alfabetis, dan kegagalan mengabaikan nilai `NULL` pada mata kuliah yang sedang berjalan.
+- **Plan:** Merancang satu query SQLAlchemy 2.0 berbasis `NOT EXISTS` dengan join `skala_nilai.bobot >= 2` dan filter `nilai IS NOT NULL` + `krs.semester < semester_aktif`, lalu memverifikasi rencana eksekusi (`EXPLAIN QUERY PLAN`) serta menyusun panduan `EXPLAIN` MySQL.
+- **Act:** Mengimplementasikan `app/services/krs_queries.py`, mengekspornya di `app/services/__init__.py`, menjalankan pengujian seluruh skenario batas dengan penghitung query (`query_count == 1`), dan melakukan commit perubahan beserta pencatatan log AI.
+- **Reflect:** Memeriksa langsung `EXPLAIN QUERY PLAN` membantu melihat secara objektif perbedaan antara indeks biasa (`USING INDEX` pada `krs_detail`) dan covering index (`USING COVERING INDEX` pada `krs`), sehingga usulan indeks tambahan didasarkan pada bukti eksekusi nyata, bukan sekadar asumsi.
+
+
 
 
 
